@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.5 (2026-12-26)
+
+- The app starts when Windows itself has been running for less than a day. It used to quit without a word (#4)
+- Suggestions no longer stop after a while. The language model's server blocked once its unread output had filled a pipe, and the app went on showing Ready
+- A model server that ends or stops answering is started again, with longer pauses if it keeps failing. The tray and the dashboard say when suggestions are off, and why
+- The model loads and downloads in the background: typos are fixed and the tray menu works meanwhile. A model that fails to load leaves the one before it running, and choosing a model again retries it
+- The log no longer holds typed text at any level. The first start replaces an older log, which had words from fixes and suggestions in it
+- An accepted suggestion is typed instead of pasted, so the clipboard keeps what you copied, pictures and files included
+- Your keys are held only while a fix goes in, no longer while the model thinks. If you type on before its answer, that fix is skipped
+- No grey suggestions in terminals, whose text cannot be read back to check that a suggestion still fits. Typos are still fixed there
+- Ctrl+Tab no longer ends the app when the next word is followed by a no-break space
+- A second copy of the app says that one is running and quits
+- The version is shown in the tray menu, the dashboard and the log
+
 ## 0.1.4 (2026-10-20)
 
 - The language model is asked about each word as you start typing it, so a fix that needs its view rarely holds back your keys
