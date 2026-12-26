@@ -1225,16 +1225,21 @@ impl App {
         }
         self.text_hwnd = self.last_hwnd;
         let len = self.shadow.text().chars().count();
-        let reach = self.fix_watch.as_ref().filter(|w| w.event_id == check.event_id).and_then(|w| w.reach(len));
-        if reach.is_none_or(|n| n > fixgate::TAIL) {
+        let fix = self.fix_watch.as_ref().filter(|w| w.event_id == check.event_id).and_then(FixWatch::word);
+        let Some(fix) = fix.filter(|w| len.saturating_sub(w.start) <= fixgate::TAIL) else {
             // Typed on, or gone: what is compared below no longer holds the fix.
             self.trace.say("checked", &self.last_exe, 0, "out of reach");
             return;
-        }
+        };
         let field = fixgate::field_text(&field);
         if fixgate::same_tail(&field, self.shadow.text()) {
             self.trace.say("checked", &self.last_exe, 0, "ok");
             self.record_fix_check(check.event_id, true);
+            return;
+        }
+        if fixgate::mended(&field, self.shadow.text(), &fix, |w| self.checker.is_word(w, &self.dict)) {
+            // The fix is in, but a letter lost beside it could look the same: no verdict.
+            self.trace.say("checked", &self.last_exe, 0, "the app mended another word");
             return;
         }
         if check.tries < FIX_CHECK_RETRIES {
