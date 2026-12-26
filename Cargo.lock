@@ -822,6 +822,7 @@ dependencies = [
  "anyhow",
  "env_logger",
  "futures-util",
+ "getrandom 0.3.4",
  "log",
  "reqwest",
  "serde",

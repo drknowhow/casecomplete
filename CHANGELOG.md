@@ -7,6 +7,7 @@
 - A model server that ends or stops answering is started again, with longer pauses if it keeps failing. The tray and the dashboard say when suggestions are off, and why
 - The model loads and downloads in the background: typos are fixed and the tray menu works meanwhile. A model that fails to load leaves the one before it running, and choosing a model again retries it
 - The log no longer holds typed text at any level. The first start replaces an older log, which had words from fixes and suggestions in it
+- The language model's server answers only this app. Before, a web page could also send it questions and see how long your last text was
 - An accepted suggestion is typed instead of pasted, so the clipboard keeps what you copied, pictures and files included
 - Your keys are held only while a fix goes in, no longer while the model thinks. If you type on before its answer, that fix is skipped
 - A fix goes in as one piece, so a click, a shortcut or another window that comes to the front can no longer send part of it elsewhere. If one of them came first, the fix is left out

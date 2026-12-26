@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -48,9 +49,12 @@ impl CompletionClient {
     }
 
     fn build(base_url: &str, pool: bool, silence: Option<Duration>) -> CompletionClient {
+        let mut key = HeaderValue::from_str(&format!("Bearer {}", crate::sidecar::key())).expect("a key of hex digits");
+        key.set_sensitive(true);
         // llama-server is on loopback; never route it through the system proxy.
         let mut builder = reqwest::Client::builder()
             .no_proxy()
+            .default_headers(HeaderMap::from_iter([(AUTHORIZATION, key)]))
             .connect_timeout(Duration::from_secs(5))
             .tcp_nodelay(true);
         if !pool {

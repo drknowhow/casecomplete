@@ -8,7 +8,7 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::os::windows::{io::AsRawHandle, process::CommandExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -103,6 +103,18 @@ impl Output {
     }
 }
 
+/// What llama-server asks for on every request that can see or change what it holds. Without
+/// it any web page could question it about the text typed last. New at each start of this
+/// program, and handed over in the environment, since a command line can be read by others.
+pub(crate) fn key() -> &'static str {
+    static KEY: OnceLock<String> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).expect("random bytes from the OS");
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    })
+}
+
 fn server_args(assets: &Assets, port: u16, full: bool) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "-m".into(),
@@ -167,6 +179,9 @@ impl Sidecar {
         let args = server_args(assets, port, full);
         let mut cmd = Command::new(&assets.server_exe);
         cmd.args(&args)
+            .env("LLAMA_API_KEY", key())
+            // Not a flag, which a build that does not know it would refuse.
+            .env("LLAMA_ARG_CORS_ORIGINS", "localhost")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
