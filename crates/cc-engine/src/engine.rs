@@ -1,0 +1,420 @@
+//! Keeps one llama-server answering, on a thread of its own, so the caller never waits.
+//!
+//! It loads the model, starts the server again when it ends or stops answering, with a longer
+//! pause after each failure, and puts a deadline on every request.
+
+use std::future::Future;
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio_util::sync::CancellationToken;
+
+use crate::assets::{ensure_assets_for, model_spec, Assets};
+use crate::completion::{Completion, CompletionClient};
+use crate::sidecar::Sidecar;
+
+/// Port the server gets when nothing else holds it.
+const PORT: u16 = 8089;
+
+/// The model's likeliest next tokens after a prompt, once they are in, or why there are none.
+pub type Answer = Arc<Mutex<Option<Result<Vec<(String, f32)>, String>>>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    /// A download is running. A model that answered before still does.
+    Fetching(String),
+    /// The server is starting; nothing answers until `Ready`.
+    Starting { model: String },
+    Ready { model: String },
+    /// Nothing answers. `tries` counts the failures in a row; without a `retry` the engine
+    /// waits for the next [`Engine::load`].
+    Down { why: String, tries: usize, retry: Option<Duration> },
+    /// The change to `model` failed. The model before it is kept.
+    NotChanged { model: String, why: String },
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Status(Status),
+    Token { gen: u64, text: String, logprob: Option<f32> },
+    Done { gen: u64, result: Result<Completion> },
+}
+
+/// Progress line of a download.
+pub type Progress = Box<dyn FnMut(String) + Send>;
+type Fetching = Pin<Box<dyn Future<Output = Result<Assets>> + Send>>;
+/// Finds or downloads the files of a model.
+pub type Fetch = Box<dyn Fn(String, Progress) -> Fetching + Send>;
+
+#[derive(Debug, Clone)]
+pub struct Limits {
+    /// A request fails once the server has sent nothing for this long.
+    pub silence: Duration,
+    /// With a question open for this long and no answer to any since, the server is tested.
+    pub stalled: Duration,
+    /// How long that test waits for one token before the server is started again.
+    pub probe: Duration,
+    /// Pauses before the next start after one, two, ... failures in a row; the last repeats.
+    pub pauses: Vec<Duration>,
+    /// A server that ran this long before it failed starts the count of failures over.
+    pub stable: Duration,
+    /// How often the server is looked at.
+    pub tick: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            silence: Duration::from_secs(5),
+            stalled: Duration::from_secs(5),
+            probe: Duration::from_secs(10),
+            pauses: [1, 5, 30, 120, 300].map(Duration::from_secs).to_vec(),
+            stable: Duration::from_secs(300),
+            tick: Duration::from_secs(1),
+        }
+    }
+}
+
+enum Cmd {
+    Load(String),
+    Complete { gen: u64, prompt: String, n_predict: u32, cancel: CancellationToken },
+    NextTokens { prompt: String, n: u32, answer: Answer, cancel: CancellationToken },
+}
+
+/// Handle to the engine thread. Dropping it stops the server.
+pub struct Engine {
+    tx: UnboundedSender<Cmd>,
+}
+
+impl Engine {
+    /// `root` holds the server and the models (see [`crate::ensure_assets_for`]). Events come
+    /// from the engine's thread.
+    pub fn spawn(root: PathBuf, on_event: impl Fn(Event) + Send + Sync + 'static) -> Result<Engine> {
+        let fetch: Fetch = Box::new(move |model, mut progress| {
+            let root = root.clone();
+            Box::pin(async move {
+                let mut last: Option<Instant> = None;
+                ensure_assets_for(&root, &model, move |what, done, total| {
+                    if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                        last = Some(Instant::now());
+                        progress(match total {
+                            Some(t) => format!("{what}: {} / {} MB", done >> 20, t >> 20),
+                            None => format!("{what}: {} MB", done >> 20),
+                        });
+                    }
+                })
+                .await
+            })
+        });
+        Self::spawn_with(fetch, Limits::default(), on_event)
+    }
+
+    /// [`spawn`](Self::spawn) with its parts given, for tests.
+    pub fn spawn_with(fetch: Fetch, limits: Limits, on_event: impl Fn(Event) + Send + Sync + 'static) -> Result<Engine> {
+        let (tx, rx) = unbounded_channel();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().context("engine runtime")?;
+        let keeper = Keeper {
+            fetch,
+            limits,
+            emit: Arc::new(on_event),
+            server: None,
+            work: None,
+            retry: None,
+            previous: None,
+            refused: None,
+            failures: 0,
+            open_since: Arc::default(),
+        };
+        std::thread::Builder::new()
+            .name("cc-engine".into())
+            .spawn(move || rt.block_on(keeper.run(rx)))
+            .context("engine thread")?;
+        Ok(Engine { tx })
+    }
+
+    /// Makes `model` the one that answers, downloading it first if needed. A model that
+    /// answers now does so until the new one is downloaded, and is brought back if the new
+    /// one does not start.
+    pub fn load(&self, model: &str) {
+        let _ = self.tx.send(Cmd::Load(model.to_string()));
+    }
+
+    /// Streams a completion of `prompt` back as `Token`s and a `Done`; nothing comes back
+    /// while no model answers.
+    pub fn complete(&self, gen: u64, prompt: String, n_predict: u32, cancel: CancellationToken) {
+        let _ = self.tx.send(Cmd::Complete { gen, prompt, n_predict, cancel });
+    }
+
+    /// Asks for the `n` likeliest tokens after `prompt`; `answer` is filled in unless
+    /// `cancel` fires first.
+    pub fn next_tokens(&self, prompt: String, n: u32, answer: Answer, cancel: CancellationToken) {
+        let _ = self.tx.send(Cmd::NextTokens { prompt, n, answer, cancel });
+    }
+}
+
+struct Server {
+    model: String,
+    assets: Assets,
+    sidecar: Sidecar,
+    complete: CompletionClient,
+    ask: CompletionClient,
+    since: Instant,
+}
+
+enum Work {
+    Fetched { model: String, assets: Result<Assets> },
+    Started { model: String, assets: Assets, sidecar: Result<Sidecar> },
+    Probed(bool),
+}
+
+struct Keeper {
+    fetch: Fetch,
+    limits: Limits,
+    emit: Arc<dyn Fn(Event) + Send + Sync>,
+    server: Option<Server>,
+    /// The download, start or test that runs now. Replacing it abandons it, and a server that
+    /// was starting ends with it.
+    work: Option<Pin<Box<dyn Future<Output = Work> + Send>>>,
+    /// When to start which model again after a failure.
+    retry: Option<(Instant, String, Assets)>,
+    /// The model that answered before a change, until the new one does.
+    previous: Option<(String, Assets)>,
+    /// The model that did not start, and why, while the one before it is brought back.
+    refused: Option<(String, String)>,
+    failures: usize,
+    /// When the oldest question was asked that no answer has come after. A withdrawn question
+    /// counts too: typing withdraws nearly all of them, also when the server is silent.
+    open_since: Arc<Mutex<Option<Instant>>>,
+}
+
+enum Step {
+    Cmd(Cmd),
+    Work(Work),
+    Tick,
+}
+
+impl Keeper {
+    async fn run(mut self, mut rx: UnboundedReceiver<Cmd>) {
+        let mut tick = tokio::time::interval(self.limits.tick);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let step = tokio::select! {
+                cmd = rx.recv() => match cmd {
+                    Some(cmd) => Step::Cmd(cmd),
+                    None => return,
+                },
+                done = next(&mut self.work) => Step::Work(done),
+                _ = tick.tick() => Step::Tick,
+            };
+            match step {
+                Step::Cmd(cmd) => self.on_cmd(cmd),
+                Step::Work(done) => {
+                    self.work = None;
+                    self.on_work(done);
+                }
+                Step::Tick => self.on_tick(),
+            }
+        }
+    }
+
+    fn status(&self, status: Status) {
+        (self.emit)(Event::Status(status));
+    }
+
+    fn on_cmd(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Load(model) => {
+                self.work = None;
+                self.retry = None;
+                self.refused = None;
+                self.failures = 0;
+                if self.server.as_ref().is_some_and(|s| s.model == model) {
+                    self.status(Status::Ready { model });
+                    return;
+                }
+                let emit = self.emit.clone();
+                let progress: Progress = Box::new(move |line| emit(Event::Status(Status::Fetching(line))));
+                let assets = (self.fetch)(model.clone(), progress);
+                self.work = Some(Box::pin(async move { Work::Fetched { model, assets: assets.await } }));
+            }
+            Cmd::Complete { gen, prompt, n_predict, cancel } => {
+                let Some(client) = self.server.as_ref().map(|s| s.complete.clone()) else { return };
+                let (emit, open) = (self.emit.clone(), self.asked());
+                tokio::spawn(async move {
+                    let (tokens, first) = (emit.clone(), open.clone());
+                    let withdrawn = cancel.clone();
+                    let result = client
+                        .complete_with_probs(&prompt, n_predict, cancel, move |text, logprob| {
+                            answered(&first);
+                            tokens(Event::Token { gen, text: text.to_string(), logprob });
+                        })
+                        .await;
+                    if result.is_ok() && !withdrawn.is_cancelled() {
+                        answered(&open);
+                    }
+                    emit(Event::Done { gen, result });
+                });
+            }
+            Cmd::NextTokens { prompt, n, answer, cancel } => {
+                let Some(client) = self.server.as_ref().map(|s| s.ask.clone()) else {
+                    put(&answer, Err("no model is running".into()));
+                    return;
+                };
+                let open = self.asked();
+                tokio::spawn(async move {
+                    // Dropping a withdrawn question closes its connection.
+                    let top = tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        top = client.next_tokens(&prompt, n) => top,
+                    };
+                    if top.is_ok() {
+                        answered(&open);
+                    }
+                    put(&answer, top.map_err(|e| format!("{e:#}")));
+                });
+            }
+        }
+    }
+
+    fn asked(&self) -> Arc<Mutex<Option<Instant>>> {
+        self.open_since.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(Instant::now);
+        self.open_since.clone()
+    }
+
+    fn on_work(&mut self, done: Work) {
+        match done {
+            Work::Fetched { model, assets: Ok(assets) } => {
+                if let Some(old) = self.server.take() {
+                    self.previous = Some((old.model.clone(), old.assets.clone()));
+                }
+                self.start(model, assets);
+            }
+            Work::Fetched { model, assets: Err(e) } => {
+                let why = format!("{e:#}");
+                log::warn!("{model}: files not available: {why}");
+                if self.server.is_some() {
+                    self.status(Status::NotChanged { model, why });
+                } else {
+                    self.failures += 1;
+                    self.status(Status::Down { why, tries: self.failures, retry: None });
+                }
+            }
+            Work::Started { model, assets, sidecar: Ok(sidecar) } => {
+                let url = sidecar.base_url();
+                log::info!("engine ready: {model} at {url}");
+                answered(&self.open_since);
+                self.previous = None;
+                self.server = Some(Server {
+                    model: model.clone(),
+                    assets,
+                    complete: CompletionClient::with_deadline(&url, self.limits.silence),
+                    ask: CompletionClient::unpooled(&url, self.limits.silence),
+                    sidecar,
+                    since: Instant::now(),
+                });
+                self.status(Status::Ready { model });
+                if let Some((model, why)) = self.refused.take() {
+                    self.status(Status::NotChanged { model, why });
+                }
+            }
+            Work::Started { model, assets, sidecar: Err(e) } => {
+                let why = format!("{e:#}");
+                match self.previous.take() {
+                    Some((old, old_assets)) if old != model => {
+                        log::warn!("{model} did not start: {why}; back to {old}");
+                        self.refused = Some((model, why));
+                        self.start(old, old_assets);
+                    }
+                    _ => self.failed(model, assets, why),
+                }
+            }
+            Work::Probed(true) => answered(&self.open_since),
+            Work::Probed(false) => {
+                if let Some(server) = self.server.take() {
+                    self.lost(server, "the model server stopped answering".into());
+                }
+            }
+        }
+    }
+
+    fn on_tick(&mut self) {
+        if self.retry.as_ref().is_some_and(|(at, ..)| Instant::now() >= *at) {
+            if let Some((_, model, assets)) = self.retry.take() {
+                self.start(model, assets);
+            }
+        }
+        let Some(server) = self.server.as_mut() else { return };
+        if let Some(status) = server.sidecar.exited() {
+            if let Some(server) = self.server.take() {
+                self.lost(server, format!("the model server ended ({status})"));
+            }
+            return;
+        }
+        let open = *self.open_since.lock().unwrap_or_else(|p| p.into_inner());
+        if self.work.is_none() && open.is_some_and(|t| t.elapsed() >= self.limits.stalled) {
+            let client = CompletionClient::unpooled(&server.sidecar.base_url(), self.limits.probe);
+            let wait = self.limits.probe;
+            self.work = Some(Box::pin(async move {
+                Work::Probed(matches!(tokio::time::timeout(wait, client.next_tokens("The", 1)).await, Ok(Ok(_))))
+            }));
+        }
+    }
+
+    fn start(&mut self, model: String, assets: Assets) {
+        self.status(Status::Starting { model: model.clone() });
+        self.work = Some(Box::pin(async move {
+            let sidecar = Sidecar::start(&assets, free_port()).await.context("start llama-server");
+            Work::Started { model, assets, sidecar }
+        }));
+    }
+
+    /// A server that was answering no longer does.
+    fn lost(&mut self, server: Server, why: String) {
+        if server.since.elapsed() >= self.limits.stable {
+            self.failures = 0;
+        }
+        let (model, assets) = (server.model.clone(), server.assets.clone());
+        drop(server);
+        // A probe asks the server that is gone; a download goes on, and its model starts next.
+        self.failed(model, assets, why);
+    }
+
+    fn failed(&mut self, model: String, assets: Assets, why: String) {
+        let pauses = &self.limits.pauses;
+        let pause = pauses.get(self.failures).or(pauses.last()).copied().unwrap_or_default();
+        self.failures += 1;
+        log::warn!("{model}: {why}; next start in {pause:?}");
+        self.retry = Some((Instant::now() + pause, model, assets));
+        self.status(Status::Down { why, tries: self.failures, retry: Some(pause) });
+    }
+}
+
+async fn next(work: &mut Option<Pin<Box<dyn Future<Output = Work> + Send>>>) -> Work {
+    match work {
+        Some(work) => work.await,
+        None => std::future::pending().await,
+    }
+}
+
+fn answered(open_since: &Mutex<Option<Instant>>) {
+    *open_since.lock().unwrap_or_else(|p| p.into_inner()) = None;
+}
+
+fn put(answer: &Answer, top: Result<Vec<(String, f32)>, String>) {
+    *answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(top);
+}
+
+fn free_port() -> u16 {
+    let port_of = |port| Some(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok()?.local_addr().ok()?.port());
+    port_of(PORT).or_else(|| port_of(0)).unwrap_or(PORT)
+}
+
+/// Name of `model` for people.
+pub fn model_label(model: &str) -> &str {
+    model_spec(model).map_or(model, |m| m.label)
+}

@@ -21,3 +21,8 @@ windows = { workspace = true, features = ["Win32_System_JobObjects", "Win32_Secu
 
 [dev-dependencies]
 env_logger.workspace = true
+
+# Runs itself as a stand-in for llama-server, which the usual test harness would not allow.
+[[test]]
+name = "engine"
+harness = false

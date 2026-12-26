@@ -31,17 +31,23 @@ pub struct CompletionClient {
 
 impl CompletionClient {
     pub fn new(base_url: &str) -> CompletionClient {
-        Self::build(base_url, true)
+        Self::build(base_url, true, None)
     }
 
-    /// A client that opens a new connection for each request, for a caller whose runtime
-    /// runs only during its own requests. Nothing polls an idle pooled connection between
-    /// them, so one the server has closed would fail the next request (os error 10053).
-    pub fn unpooled(base_url: &str) -> CompletionClient {
-        Self::build(base_url, false)
+    /// Like [`new`](Self::new), but a request fails once the server has sent nothing for
+    /// `silence`, before its first byte or between two.
+    pub fn with_deadline(base_url: &str, silence: Duration) -> CompletionClient {
+        Self::build(base_url, true, Some(silence))
     }
 
-    fn build(base_url: &str, pool: bool) -> CompletionClient {
+    /// Like [`with_deadline`](Self::with_deadline), but opens a new connection for each
+    /// request: an idle one that llama-server has closed fails the next request on it (os
+    /// error 10053).
+    pub fn unpooled(base_url: &str, silence: Duration) -> CompletionClient {
+        Self::build(base_url, false, Some(silence))
+    }
+
+    fn build(base_url: &str, pool: bool, silence: Option<Duration>) -> CompletionClient {
         // llama-server is on loopback; never route it through the system proxy.
         let mut builder = reqwest::Client::builder()
             .no_proxy()
@@ -49,6 +55,9 @@ impl CompletionClient {
             .tcp_nodelay(true);
         if !pool {
             builder = builder.pool_max_idle_per_host(0);
+        }
+        if let Some(silence) = silence {
+            builder = builder.read_timeout(silence);
         }
         let http = builder.build().expect("building reqwest client");
         CompletionClient { http, base_url: base_url.trim_end_matches('/').to_string() }
@@ -262,7 +271,7 @@ fn parse_sse_line(line: &str) -> Result<Option<SseEvent>> {
     let v: Value = match serde_json::from_str(payload) {
         Ok(v) => v,
         Err(e) => {
-            log::warn!("ignoring undecodable completion chunk ({e}): {payload}");
+            log::warn!("ignoring an undecodable completion chunk of {} bytes ({e})", payload.len());
             return Ok(None);
         }
     };

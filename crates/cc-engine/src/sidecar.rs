@@ -2,20 +2,25 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, TcpListener};
-use std::process::Stdio;
+#[cfg(windows)]
+use std::os::windows::{io::AsRawHandle, process::CommandExt};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::process::{Child, Command};
 
 use crate::assets::Assets;
 
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(60);
 const HEALTH_INTERVAL: Duration = Duration::from_millis(100);
 const TAIL_LINES: usize = 40;
+/// How long to wait for the process to end once stopped, so that its port and memory are free,
+/// and for the rest of its output.
+const STOP_WAIT: Duration = Duration::from_secs(2);
 
 /// A running `llama-server` bound to 127.0.0.1. The process is killed when this is dropped
 /// and, on Windows, when this process dies for any reason (job object with kill-on-close).
@@ -23,45 +28,36 @@ pub struct Sidecar {
     child: Child,
     base_url: String,
     #[cfg(windows)]
-    _job: job::Job,
+    _job: Option<std::os::windows::io::OwnedHandle>,
 }
 
 #[cfg(windows)]
 mod job {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
-    pub struct Job(HANDLE);
-
-    impl Job {
-        pub fn kill_on_close(child: HANDLE) -> anyhow::Result<Job> {
-            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            // SAFETY: plain Win32 calls with valid handles and a correctly sized struct.
-            unsafe {
-                let job = CreateJobObjectW(None, None)?;
-                SetInformationJobObject(
-                    job,
-                    JobObjectExtendedLimitInformation,
-                    &info as *const _ as *const _,
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                )?;
-                AssignProcessToJobObject(job, child)?;
-                Ok(Job(job))
-            }
-        }
-    }
-
-    impl Drop for Job {
-        fn drop(&mut self) {
-            // SAFETY: handle was created by CreateJobObjectW and is closed exactly once.
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
+    /// A job that ends `child` when the returned handle closes.
+    pub fn kill_on_close(child: HANDLE) -> anyhow::Result<OwnedHandle> {
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: plain Win32 calls with valid handles and a correctly sized struct; the new
+        // job handle has no other owner.
+        unsafe {
+            let job = OwnedHandle::from_raw_handle(CreateJobObjectW(None, None)?.0);
+            let raw = HANDLE(job.as_raw_handle());
+            SetInformationJobObject(
+                raw,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )?;
+            AssignProcessToJobObject(raw, child)?;
+            Ok(job)
         }
     }
 }
@@ -107,21 +103,23 @@ fn looks_like_bad_args(tail: &str) -> bool {
         .any(|needle| t.contains(needle))
 }
 
-fn pump_lines<R>(reader: R, stream: &'static str, tail: LogTail)
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(reader).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            log::debug!(target: "llama-server", "[{stream}] {line}");
+/// Reads one of the server's output pipes for as long as the server lives. On a thread of its
+/// own: a pipe nobody reads fills up, and llama-server then stops in the middle of a request.
+fn pump_lines(reader: impl Read + Send + 'static, stream: &'static str, tail: LogTail) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new().name(format!("cc-llama-{stream}")).spawn(move || {
+        let mut reader = BufReader::new(reader);
+        let mut line = Vec::new();
+        while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            let text = String::from_utf8_lossy(&line).trim_end().to_string();
+            line.clear();
+            log::debug!(target: "llama-server", "[{stream}] {text}");
             let mut t = tail.lock().unwrap_or_else(|e| e.into_inner());
             if t.len() >= TAIL_LINES {
                 t.pop_front();
             }
-            t.push_back(line);
+            t.push_back(text);
         }
-    });
+    })
 }
 
 fn tail_text(tail: &LogTail) -> String {
@@ -155,43 +153,50 @@ impl Sidecar {
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
         log::debug!("spawning {} {:?}", assets.server_exe.display(), args);
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("spawning {}", assets.server_exe.display()))?;
-        #[cfg(windows)]
-        let job = {
-            let raw = child.raw_handle().context("child handle already closed")?;
-            job::Job::kill_on_close(windows::Win32::Foundation::HANDLE(raw))
-                .context("assigning llama-server to a job object")?
+        // Owned by the Sidecar from here on, so that every early return stops the process.
+        let mut server = Sidecar {
+            child: cmd.spawn().with_context(|| format!("spawning {}", assets.server_exe.display()))?,
+            base_url: format!("http://127.0.0.1:{port}"),
+            #[cfg(windows)]
+            _job: None,
         };
+        #[cfg(windows)]
+        {
+            let raw = windows::Win32::Foundation::HANDLE(server.child.as_raw_handle());
+            server._job = Some(job::kill_on_close(raw).context("assigning llama-server to a job object")?);
+        }
 
         let tail: LogTail = Arc::default();
-        if let Some(out) = child.stdout.take() {
-            pump_lines(out, "stdout", tail.clone());
+        let mut pumps = Vec::new();
+        if let Some(out) = server.child.stdout.take() {
+            pumps.push(pump_lines(out, "stdout", tail.clone()).context("reading llama-server's output")?);
         }
-        if let Some(err) = child.stderr.take() {
-            pump_lines(err, "stderr", tail.clone());
+        if let Some(err) = server.child.stderr.take() {
+            pumps.push(pump_lines(err, "stderr", tail.clone()).context("reading llama-server's output")?);
         }
 
-        let base_url = format!("http://127.0.0.1:{port}");
-        let health_url = format!("{base_url}/health");
+        let health_url = format!("{}/health", server.base_url);
         let http = reqwest::Client::builder()
             .no_proxy()
+            // Windows takes 2 s to refuse a port nobody listens on, which the server's is at first.
+            .connect_timeout(Duration::from_millis(200))
             .timeout(Duration::from_secs(2))
             .build()
             .context("building health-check client")?;
 
         let deadline = Instant::now() + HEALTH_TIMEOUT;
         loop {
-            if let Some(status) = child.try_wait().context("polling llama-server")? {
-                // Let the log pumps drain the last lines before we quote them.
-                tokio::time::sleep(Duration::from_millis(150)).await;
+            if let Some(status) = server.child.try_wait().context("polling llama-server")? {
+                // The pipes end with the process; read to their ends before quoting them.
+                let read_by = Instant::now() + STOP_WAIT;
+                while !pumps.iter().all(JoinHandle::is_finished) && Instant::now() < read_by {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
                 let tail = tail_text(&tail);
                 if looks_like_bad_args(&tail) {
                     return Err(ArgsRejected(tail).into());
@@ -204,7 +209,6 @@ impl Sidecar {
                 }
             }
             if Instant::now() >= deadline {
-                let _ = child.start_kill();
                 bail!(
                     "llama-server did not become healthy within {}s:\n{}",
                     HEALTH_TIMEOUT.as_secs(),
@@ -213,13 +217,13 @@ impl Sidecar {
             }
             tokio::time::sleep(HEALTH_INTERVAL).await;
         }
-        log::debug!("llama-server healthy at {base_url}");
-        Ok(Sidecar {
-            child,
-            base_url,
-            #[cfg(windows)]
-            _job: job,
-        })
+        log::debug!("llama-server healthy at {}", server.base_url);
+        Ok(server)
+    }
+
+    /// How the process ended, if it has.
+    pub fn exited(&mut self) -> Option<ExitStatus> {
+        self.child.try_wait().ok().flatten()
     }
 
     pub fn base_url(&self) -> String {
@@ -229,8 +233,11 @@ impl Sidecar {
 
 impl Drop for Sidecar {
     fn drop(&mut self) {
-        // `kill_on_drop` would do this too; being explicit keeps it obvious.
-        let _ = self.child.start_kill();
+        let _ = self.child.kill();
+        let t0 = Instant::now();
+        while matches!(self.child.try_wait(), Ok(None)) && t0.elapsed() < STOP_WAIT {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 

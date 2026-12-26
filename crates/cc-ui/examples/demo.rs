@@ -168,6 +168,7 @@ fn main() -> anyhow::Result<()> {
         profile_dir: profile.display().to_string(),
         autostart: true,
         status_line: "Ready \u{b7} Gemma 3 1B \u{b7} 118 ms".into(),
+        engine: String::new(),
     };
     *state.last_context.lock().unwrap() = Some(ContextSnapshot {
         ts_ms: now_ms() - 90_000,

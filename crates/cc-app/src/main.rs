@@ -2,9 +2,10 @@
 #![windows_subsystem = "windows"]
 //!
 //! One orchestrator thread owns all state and receives every event on one channel:
-//! keys from the hook thread, streamed tokens from the engine runtime, and a periodic tick.
-//! The hook thread never does work; the engine runs on its own tokio runtime; UIA calls
-//! happen only on the orchestrator thread (which calls `cc_context::init_thread`).
+//! keys from the hook thread, streamed tokens from the engine's thread, and a periodic tick.
+//! The hook thread never does work; downloads, starts and requests of the language model
+//! happen on the engine's thread (`cc_engine::Engine`); UIA calls happen only on the
+//! orchestrator thread (which calls `cc_context::init_thread`).
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -14,26 +15,32 @@ use std::collections::{HashMap, HashSet};
 
 mod autostart;
 mod fixgate;
+mod ghost;
+mod logfile;
 mod privacy;
+mod trace;
 use privacy::Policy;
+use trace::Trace;
 
 use cc_ui::{ContextSnapshot, ModelInfo, UiCommand, UiServer, UiSettings, UiState};
 use cc_window::Windows;
 
 use anyhow::Context;
 use cc_correct::{AutocorrectList, Checker, PersonalDictionary, Severity};
-use cc_engine::{Completion, CompletionClient, Sidecar};
+use cc_engine::{Answer, Completion, Engine, Event, Status};
 use cc_hook::{HookEvent, ShadowBuffer, SwallowState};
 use cc_overlay::{GhostStyle, Overlay};
 use cc_store::{Action, Landing, NewEvent, Outcome, Source, Store};
 use cc_tray::{Tray, TrayEvent, TrayState};
-use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError};
 use tokio_util::sync::CancellationToken;
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_ICONWARNING, MB_OK, MESSAGEBOX_STYLE};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MESSAGEBOX_STYLE,
+};
 
-const PORT: u16 = 8089;
 const DEBOUNCE: Duration = Duration::from_millis(100);
 const N_PREDICT: u32 = 24;
 const CONTEXT_CHARS: usize = 800;
@@ -48,8 +55,8 @@ const UNDERLINE_FADE_MS: u32 = 1500;
 /// Electron apps can take a while to update what UIA sees.
 const FIX_CHECK_RETRIES: u8 = 2;
 const FIX_RECHECK_AFTER: Duration = Duration::from_millis(200);
-/// How long a fix waits for the language model's view of the word. A fix that needs that
-/// view and gets no answer in time is not typed.
+/// How long a fix waits for the language model's view of the word, with the keys free. A fix
+/// that needs that view and gets no answer in time, or before the next key, is not typed.
 const MODEL_CHECK_TIMEOUT: Duration = Duration::from_millis(300);
 /// Next-token candidates asked for in that check.
 const MODEL_CHECK_TOKENS: u32 = 40;
@@ -64,75 +71,7 @@ const TERMINAL_EXES: &[&str] = &["windowsterminal.exe", "conhost.exe", "opencons
 enum Msg {
     /// A hook event and how many keys and clicks had reached the app with it.
     Key(u64, HookEvent),
-    Token { gen: u64, text: String, logprob: Option<f32> },
-    Done { gen: u64, result: anyhow::Result<Completion> },
-}
-
-enum Req {
-    /// Stream a completion of `prompt` back as `Msg::Token`s and a `Msg::Done`.
-    Complete { gen: u64, prompt: String, cancel: CancellationToken },
-    /// The likeliest next tokens after `prompt`, for a fix to check against; the engine
-    /// fills in `answer` unless `cancel` fires first.
-    NextTokens { prompt: String, answer: Answer, cancel: CancellationToken },
-}
-
-/// The model's likeliest next tokens after a prompt, once the engine has them, or why not.
-type Answer = Arc<Mutex<Option<Result<Vec<(String, f32)>, String>>>>;
-
-/// Engine runtime: receives prompts, streams tokens back as `Msg`. Next-token questions go
-/// through `ask`, which keeps no idle connections: one llama-server has closed fails the
-/// next request on it (os error 10053).
-fn spawn_engine(
-    client: CompletionClient,
-    ask: CompletionClient,
-    out: Sender<Msg>,
-) -> tokio::sync::mpsc::UnboundedSender<Req> {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Req>();
-    std::thread::Builder::new()
-        .name("cc-engine".into())
-        .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("tokio runtime");
-            rt.block_on(async move {
-                while let Some(req) = rx.recv().await {
-                    match req {
-                        Req::Complete { gen, prompt, cancel } => {
-                            let client = client.clone();
-                            let out = out.clone();
-                            tokio::spawn(async move {
-                                let out_tok = out.clone();
-                                let result = client
-                                    .complete_with_probs(&prompt, N_PREDICT, cancel, move |tok, logprob| {
-                                        let _ = out_tok.send(Msg::Token { gen, text: tok.to_string(), logprob });
-                                    })
-                                    .await;
-                                let _ = out.send(Msg::Done { gen, result });
-                            });
-                        }
-                        Req::NextTokens { prompt, answer, cancel } => {
-                            let ask = ask.clone();
-                            tokio::spawn(async move {
-                                // A withdrawn question is dropped here, closing its connection.
-                                let t0 = Instant::now();
-                                let top = tokio::select! {
-                                    _ = cancel.cancelled() => {
-                                        log::debug!("model question withdrawn after {} ms", t0.elapsed().as_millis());
-                                        return;
-                                    }
-                                    top = ask.next_tokens(&prompt, MODEL_CHECK_TOKENS) => top.map_err(|e| format!("{e:#}")),
-                                };
-                                log::debug!("model question answered in {} ms ({} chars)", t0.elapsed().as_millis(), prompt.len());
-                                *answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(top);
-                            });
-                        }
-                    }
-                }
-            });
-        })
-        .expect("spawn engine thread");
-    tx
+    Engine(Event),
 }
 
 /// The last auto-applied correction, revertable while the hook's revert window is open.
@@ -141,6 +80,27 @@ struct Fix {
     replacement: String,
     boundary: char,
     event_id: i64,
+}
+
+/// A fix found at the end of a word, typed once it is known to be right.
+struct Planned {
+    c: cc_correct::Candidate,
+    /// The rules could not settle the word: only the language model can.
+    guess: bool,
+    word: String,
+    sentence: String,
+    boundary: char,
+    hwnd: isize,
+    element: u64,
+    since: Instant,
+}
+
+/// What the language model makes of a fix.
+enum Verdict {
+    Type(String),
+    /// Its answer is still on the way.
+    Wait,
+    Leave(&'static str),
 }
 
 /// A fix to compare against the field once its keys have landed (UIA fields only).
@@ -207,6 +167,8 @@ struct App {
     prev_boundary: Option<(String, usize)>,
     auto_level: Option<Severity>,
     last_fix: Option<Fix>,
+    /// The fix that waits for the language model. Any key withdraws it.
+    planned: Option<Planned>,
     fix_check: Option<FixCheck>,
     breaker: fixgate::Breaker,
     store: Store,
@@ -215,8 +177,14 @@ struct App {
     root: PathBuf,
     policy: Policy,
     model_id: String,
-    rt: tokio::runtime::Runtime,
-    sidecar: Option<Sidecar>,
+    engine: Engine,
+    /// The model answers requests.
+    engine_ready: bool,
+    /// What the engine does or why it does not answer, for the status line.
+    engine_line: String,
+    /// The box that says suggestions are off was shown.
+    engine_box_shown: bool,
+    trace: Trace,
     denied_hwnd: isize,
     ui_state: Arc<UiState>,
     ui: UiServer,
@@ -251,9 +219,9 @@ struct App {
     logprob_sum: f32,
     min_conf: f32,
     style_lines: Vec<String>,
-    style_refreshed: Instant,
-    last_tune: Instant,
-    last_status: Instant,
+    style_refreshed: Option<Instant>,
+    last_tune: Option<Instant>,
+    last_status: Option<Instant>,
     /// Keys the hook swallowed during an injection, replayed once the channel has drained.
     replay: String,
     replay_at: Option<Instant>,
@@ -271,6 +239,8 @@ struct App {
     applied: u64,
     ghost: String,
     ghost_visible: bool,
+    /// What the event being handled would hide the ghost for (`Trace`).
+    hides: &'static str,
     /// What was typed along or accepted from the current completion, so that later tokens
     /// do not show it again.
     consumed: String,
@@ -282,7 +252,6 @@ struct App {
     first_token_logged: bool,
     swallow: Arc<SwallowState>,
     overlay: Overlay,
-    engine: tokio::sync::mpsc::UnboundedSender<Req>,
     style: GhostStyle,
     last_exe: String,
     last_hwnd: isize,
@@ -360,6 +329,7 @@ impl App {
                 profile_dir: self.profile.display().to_string(),
                 autostart: autostart::is_enabled(),
                 status_line,
+                engine: if self.engine_ready { String::new() } else { self.engine_line.clone() },
             };
         }
     }
@@ -395,7 +365,7 @@ impl App {
     }
 
     fn on_ui_command(&mut self, cmd: UiCommand) {
-        log::info!("ui: {cmd:?}");
+        log::info!("ui: {}", logfile::kind(&cmd));
         match cmd {
             UiCommand::SetEnabled(b) => self.on_tray(TrayEvent::Enabled(b)),
             UiCommand::PauseMinutes(m) => self.on_tray(TrayEvent::PauseMinutes(m)),
@@ -451,6 +421,9 @@ impl App {
         }
         if !self.ghost.is_empty() || self.ghost_visible {
             self.overlay.hide();
+        }
+        if self.ghost_visible {
+            self.trace.say("hidden", &self.last_exe, 0, self.hides);
         }
         self.ghost.clear();
         self.ghost_visible = false;
@@ -559,12 +532,12 @@ impl App {
             self.pending = true;
             return;
         }
-        if !self.field_allowed() {
+        // No suggestions in a terminal: its text cannot be read back, so nothing could check
+        // that one still fits.
+        if !self.engine_ready || !self.field_allowed() || self.in_terminal {
             return;
         }
-        if !self.in_terminal {
-            self.adopt_field_text();
-        }
+        self.adopt_field_text();
         let ctx = self.shadow.text().to_string();
         if ctx.trim().split_whitespace().count() < 2 {
             return;
@@ -603,7 +576,7 @@ impl App {
         self.gen += 1;
         self.req_started = Some(Instant::now());
         self.first_token_logged = false;
-        let _ = self.engine.send(Req::Complete { gen: self.gen, prompt: ctx, cancel: self.cancel.clone() });
+        self.engine.complete(self.gen, ctx, N_PREDICT, self.cancel.clone());
     }
 
     /// The model prompt for `ctx`: recently accepted sentences in this app give the base
@@ -629,7 +602,7 @@ impl App {
         }
         let answer: Answer = Arc::new(Mutex::new(None));
         let cancel = CancellationToken::new();
-        let _ = self.engine.send(Req::NextTokens { prompt: prompt.clone(), answer: answer.clone(), cancel: cancel.clone() });
+        self.engine.next_tokens(prompt.clone(), MODEL_CHECK_TOKENS, answer.clone(), cancel.clone());
         self.ahead = Some((prompt, answer.clone(), cancel));
         answer
     }
@@ -637,7 +610,7 @@ impl App {
     /// A word was just started: ask the model now what may follow the text before it, so a
     /// fix at the word's end finds the answer there. Only where a completion could go.
     fn ask_ahead(&mut self) {
-        if self.sidecar.is_none() || self.auto_level.is_none() || !self.field_allowed() {
+        if !self.engine_ready || self.auto_level.is_none() || !self.field_allowed() {
             return;
         }
         let text = self.shadow.text();
@@ -662,50 +635,34 @@ impl App {
         top.ok()
     }
 
-    /// The model's likeliest next tokens after `ctx`, the text up to a typo. Err when the
-    /// engine gives no answer within `MODEL_CHECK_TIMEOUT`.
-    fn model_top(&mut self, ctx: &str) -> Result<Vec<(String, f32)>, String> {
+    /// The word to type for the spelling fix `c` once the language model has read `ctx`, the
+    /// text up to the typo. The model may pick another of the typo's spellings than the typing
+    /// model did (`fixgate::model_pick`); a `guess`, which the rules could not settle, needs
+    /// that pick. Without one, a rules fix goes in unless the model clearly expects another
+    /// word close to the typo (`fixgate::model_prefers`). With no engine, or no text before
+    /// the typo to ask about, a rules fix goes in as it is. Never waits.
+    fn settle(&mut self, ctx: &str, c: &cc_correct::Candidate, guess: bool) -> Verdict {
+        if !self.engine_ready || ctx.trim().is_empty() {
+            return if guess { Verdict::Leave("there is no model to ask") } else { Verdict::Type(c.replacement.clone()) };
+        }
         let answer = self.ask_model(self.prompt_for(ctx.to_string()));
-        let t0 = Instant::now();
-        loop {
-            if let Some(top) = answer.lock().unwrap_or_else(|p| p.into_inner()).clone() {
-                log::debug!("model check answered {} ms after the word", t0.elapsed().as_millis());
-                return top.map_err(|e| {
-                    log::debug!("model check failed: {e}");
-                    "the model gave no answer".to_string()
-                });
-            }
-            if t0.elapsed() >= MODEL_CHECK_TIMEOUT {
-                return Err(format!("the model gave no answer within {} ms", MODEL_CHECK_TIMEOUT.as_millis()));
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    /// The word to type for the spelling fix `c` once the language model has read `before`,
-    /// the text up to the typo, or why nothing is typed. The model may pick another of the
-    /// typo's spellings than the typing model did (`fixgate::model_pick`); a `guess`, which
-    /// the rules could not settle, needs that pick. Without one, a rules fix goes in unless
-    /// the model clearly expects another word close to the typo (`fixgate::model_prefers`).
-    /// With no engine, or no text before the typo to ask about, a rules fix goes in as it is.
-    fn settle(&mut self, before: &str, c: &cc_correct::Candidate, guess: bool) -> Result<String, String> {
-        let ctx = before.trim_end_matches(' ');
-        if self.sidecar.is_none() || ctx.trim().is_empty() {
-            return if guess { Err("there is no model to ask".into()) } else { Ok(c.replacement.clone()) };
-        }
-        let top = self.model_top(ctx)?;
+        let top = match answer.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            None => return Verdict::Wait,
+            Some(Err(_)) => return Verdict::Leave("the model gave no answer"),
+            Some(Ok(top)) => top,
+        };
         if !self.demoted.contains(CONTEXT_RULE) {
             let options = self.checker.typo_options(&c.original, &self.dict);
             if let Some(pick) = fixgate::model_pick(&c.original, &options, &top) {
-                return Ok(pick);
+                return Verdict::Type(pick);
             }
         }
         if guess {
-            return Err("the model expects none of its spellings".into());
+            return Verdict::Leave("the model expects none of its spellings");
         }
         match fixgate::model_prefers(&c.original, &c.replacement, &top, |w| self.checker.is_word(w, &self.dict)) {
-            Some(word) => Err(format!("the model expects {word:?}")),
-            None => Ok(c.replacement.clone()),
+            Some(_) => Verdict::Leave("the model expects another word"),
+            None => Verdict::Type(c.replacement.clone()),
         }
     }
 
@@ -721,6 +678,7 @@ impl App {
             self.style.font_px = (rect.h as f32 * 0.8).clamp(11.0, 40.0);
         }
         self.overlay.show_ghost(&self.ghost, rect.x + rect.w, rect.y, &self.style);
+        self.trace.say("shown", &self.last_exe, self.ghost.chars().count(), "");
         if !self.ghost_visible {
             self.ghost_visible = true;
             self.swallow.set_ghost_visible(true);
@@ -739,6 +697,7 @@ impl App {
         // A key that reached the app after the Tab would put the text in the wrong place.
         if !self.swallow.begin_capture(self.applied) {
             log::debug!("completion not inserted: typed ahead of it");
+            self.trace.say("hidden", &self.last_exe, 0, self.hides);
             self.cancel_ghost();
             self.pending = true;
             return true;
@@ -749,18 +708,16 @@ impl App {
         let text = if whole {
             std::mem::take(&mut self.ghost)
         } else {
-            // first word including its leading whitespace and one trailing space if present
-            let g = &self.ghost;
-            let start = g.len() - g.trim_start().len();
-            let rest = &g[start..];
-            let end = rest.find(char::is_whitespace).map(|i| start + i + 1).unwrap_or(g.len());
-            let end = end.min(g.len());
-            let head = g[..end].to_string();
-            self.ghost = g[end..].to_string();
-            head
+            let rest = self.ghost.split_off(ghost::next_word(&self.ghost));
+            std::mem::replace(&mut self.ghost, rest)
         };
-        log::debug!("inject {text:?}");
-        let result = if use_paste() { cc_inject::paste_text(&text) } else { cc_inject::type_text(&text) };
+        log::debug!("inject {} characters", text.chars().count());
+        // Ctrl is still down from Ctrl+Tab and would turn the letters into shortcuts.
+        let result = cc_inject::release_ctrl().and_then(|()| match accept_mode() {
+            Accept::Keys => cc_inject::type_text_keys(&text, Duration::ZERO),
+            Accept::Unicode => cc_inject::type_text(&text),
+            Accept::Paste => cc_inject::paste_text(&text),
+        });
         self.end_capture();
         if let Err(e) = result {
             log::warn!("inject failed: {e:#}");
@@ -770,6 +727,7 @@ impl App {
         for c in text.chars() {
             self.shadow.push(c);
         }
+        self.trace.say("taken", &self.last_exe, text.chars().count(), "");
         let more = !self.ghost.is_empty();
         if more {
             self.consumed.push_str(&text);
@@ -779,8 +737,7 @@ impl App {
             // Tab-Tab chaining: ask for the next sentence once the injected keys have been
             // consumed. UIA calls into the target while it is still processing injected
             // VK_PACKET events garble the text, so hold off for a while first.
-            let settle = if use_paste() { Duration::from_millis(50) } else { inject_settle(text.chars().count()) };
-            self.last_key = Instant::now() + settle;
+            self.last_key = Instant::now() + inject_settle(text.chars().count());
             self.pending = true;
         }
         true
@@ -844,7 +801,7 @@ impl App {
                         at_end(c)
                             && c.rule == "spell"
                             && c.severity == Severity::S2
-                            && self.sidecar.is_some()
+                            && self.engine_ready
                             && !self.demoted.contains(CONTEXT_RULE)
                             && !self.checker.typo_options(&c.original, &self.dict).is_empty()
                     })
@@ -853,13 +810,12 @@ impl App {
                 at.map(|i| found.swap_remove(i))
             }
         };
-        let Some(mut c) = candidate else {
+        let Some(c) = candidate else {
             self.prev_boundary = Some((word, self.shadow.text().chars().count()));
             return;
         };
-        if !guess && self.undone.contains(&(c.original.to_lowercase(), c.replacement.to_lowercase())) {
-            log::info!("fix {:?} -> {:?} [{}] not applied: undone before", c.original, c.replacement, c.rule);
-            self.prev_boundary = Some((word, self.shadow.text().chars().count()));
+        if !guess && self.was_undone(&c.original, &c.replacement) {
+            self.leave(&c, word, "undone before");
             return;
         }
         // The fix deletes `original` back from the caret. Unless the shadow saw what precedes
@@ -869,76 +825,111 @@ impl App {
         let taught = listed && self.auto.is_user_entry(&c.original);
         let is_word = |token: &str| taught || self.checker.is_word(token, &self.dict);
         if let Some(why) = fixgate::reject(&c.original, &c.replacement, whole_word, listed, is_word) {
-            log::info!("fix {:?} -> {:?} [{}] not applied: {why}", c.original, c.replacement, c.rule);
-            self.prev_boundary = Some((word, self.shadow.text().chars().count()));
+            self.leave(&c, word, why);
             return;
         }
+        self.try_fix(Planned { c, guess, word, sentence, boundary, hwnd, element, since: t0 });
+    }
+
+    fn was_undone(&self, original: &str, replacement: &str) -> bool {
+        self.undone.contains(&(original.to_lowercase(), replacement.to_lowercase()))
+    }
+
+    /// Leaves `word` as typed. Retyped, it may still teach a correction.
+    fn leave(&mut self, c: &cc_correct::Candidate, word: String, why: &str) {
+        self.dropped(&c.rule, why);
+        self.prev_boundary = Some((word, self.shadow.text().chars().count()));
+    }
+
+    fn dropped(&mut self, rule: &str, why: &str) {
+        log::info!("fix [{rule}] not applied: {why}");
+        self.trace.say("dropped", &self.last_exe, 0, why);
+    }
+
+    /// Something happened before the model answered about the planned fix.
+    fn withdraw_planned(&mut self) {
+        if let Some(p) = self.planned.take() {
+            self.leave(&p.c, p.word, "typed ahead of it");
+        }
+    }
+
+    /// The model has answered about the planned fix, or takes too long.
+    fn planned_is_due(&self) -> bool {
+        self.planned.as_ref().is_some_and(|p| {
+            let answered = self.ahead.as_ref().is_some_and(|(_, a, _)| a.lock().unwrap_or_else(|p| p.into_inner()).is_some());
+            answered || p.since.elapsed() >= MODEL_CHECK_TIMEOUT
+        })
+    }
+
+    /// Types a fix, or puts it by while the language model has not answered yet. The user's
+    /// keys are held only while the fix goes in (`replace_tail`), never for the model.
+    fn try_fix(&mut self, p: Planned) {
+        let Planned { mut c, guess, word, sentence, boundary, hwnd, element, since } = p;
         // A fix goes only where a completion may: an editable field, not a password, in an app
         // the privacy settings allow. The focus is read again: the last read may be from
         // before a click or a window switch, and then the shadow describes another field.
         let allowed = self.field_allowed();
         if !allowed || self.last_hwnd != hwnd || (element != 0 && self.last_element != element) {
-            let why = if allowed { "the focus moved" } else { "the focus is not a field it may type in" };
-            log::info!("fix {:?} -> {:?} [{}] not applied: {why}", c.original, c.replacement, c.rule);
+            self.dropped(&c.rule, if allowed { "the focus moved" } else { "the focus is not a field it may type in" });
             self.prev_boundary = None;
             return;
         }
+        // Reading the focus or the field forgets the shadow when something else changed them.
+        let text = self.shadow.text();
+        let Some(ctx) = text.strip_suffix(boundary).and_then(|t| t.strip_suffix(c.original.as_str())) else {
+            self.dropped(&c.rule, "the field changed");
+            self.prev_boundary = None;
+            return;
+        };
+        let ctx = ctx.trim_end_matches(' ').to_string();
         self.prev_boundary = None;
         self.cancel_ghost();
         // A spelling the typing model guessed, other than doubled keys, gets the language
-        // model's view of the word first, with keys captured meanwhile so the field stays put.
+        // model's view of the word first.
         let guessed = c.rule == "spell" && c.severity == Severity::S0 && !cc_correct::is_doubled_letter_typo(&c.original, &c.replacement);
         if guess || guessed {
-            if !self.swallow.begin_capture(self.applied) {
-                log::info!("fix not applied: typed ahead of it");
-                return;
-            }
-            let text = self.shadow.text();
-            let before = text[..text.len() - boundary.len_utf8() - c.original.len()].to_string();
-            match self.settle(&before, &c, guess) {
-                Ok(fix) => {
+            match self.settle(&ctx, &c, guess) {
+                Verdict::Type(fix) => {
                     if guess || fix != c.replacement {
                         c.rule = CONTEXT_RULE.into();
                     }
                     c.replacement = fix;
                 }
-                Err(why) => {
-                    log::info!("fix {:?} -> {:?} [{}] not applied: {why}", c.original, c.replacement, c.rule);
-                    self.end_capture();
-                    self.prev_boundary = Some((word, self.shadow.text().chars().count()));
+                Verdict::Wait if since.elapsed() < MODEL_CHECK_TIMEOUT => {
+                    self.planned = Some(Planned { c, guess, word, sentence, boundary, hwnd, element, since });
+                    return;
+                }
+                Verdict::Wait => {
+                    self.leave(&c, word, "the model gave no answer in time");
+                    return;
+                }
+                Verdict::Leave(why) => {
+                    self.leave(&c, word, why);
                     return;
                 }
             }
-            if self.undone.contains(&(c.original.to_lowercase(), c.replacement.to_lowercase())) {
-                log::info!("fix {:?} -> {:?} [{}] not applied: undone before", c.original, c.replacement, c.rule);
-                self.end_capture();
-                self.prev_boundary = Some((word, self.shadow.text().chars().count()));
+            if self.was_undone(&c.original, &c.replacement) {
+                self.leave(&c, word, "undone before");
                 return;
             }
         }
         // Doubled keys are fixed without waiting for the model, but when its view of the
         // word is already in, it may pick another spelling (`madd` after `It` is `made`).
         if !guess && !guessed && c.rule == "spell" && !self.demoted.contains(CONTEXT_RULE) {
-            let text = self.shadow.text();
-            let before = text[..text.len() - boundary.len_utf8() - c.original.len()].trim_end_matches(' ').to_string();
-            let pick = self.model_top_now(&before).and_then(|top| {
+            let pick = self.model_top_now(&ctx).and_then(|top| {
                 fixgate::model_pick(&c.original, &self.checker.typo_options(&c.original, &self.dict), &top)
             });
             if let Some(pick) = pick.filter(|p| *p != c.replacement) {
-                if self.undone.contains(&(c.original.to_lowercase(), pick.to_lowercase())) {
-                    log::info!("fix {:?} -> {:?} [{CONTEXT_RULE}] not applied: undone before", c.original, pick);
-                    self.prev_boundary = Some((word, self.shadow.text().chars().count()));
+                if self.was_undone(&c.original, &pick) {
+                    self.leave(&c, word, "undone before");
                     return;
                 }
                 c.rule = CONTEXT_RULE.into();
                 c.replacement = pick;
             }
         }
-        let check_ms = t0.elapsed().as_millis() as u32;
-        log::info!(
-            "fix {:?} -> {:?} [{} {:?} {:.2}] checked in {} ms",
-            c.original, c.replacement, c.rule, c.severity, c.confidence, check_ms
-        );
+        let check_ms = since.elapsed().as_millis() as u32;
+        log::info!("fix [{} {:?} {:.2}] checked in {check_ms} ms", c.rule, c.severity, c.confidence);
         let caret = cc_context::caret_rect();
         let mut typed = c.replacement.clone();
         typed.push(boundary);
@@ -948,6 +939,7 @@ impl App {
         if !self.replace_tail(&delete, &typed) {
             return;
         }
+        self.trace.say("fixed", &self.last_exe, c.replacement.chars().count(), &c.rule);
         let event_id = self
             .store
             .log(&NewEvent {
@@ -1014,42 +1006,35 @@ impl App {
         if let Err(e) = self.auto.save(&self.auto_path) {
             log::warn!("autocorrect save failed: {e}");
         }
-        log::info!("learned {:?} -> {:?}", prev, word);
+        log::info!("learned a correction");
     }
 
     /// Deletes `delete` from before the caret and types `typed`, keeping the shadow in step.
     fn replace_tail(&mut self, delete: &str, typed: &str) -> bool {
         let del = delete.chars().count();
         let gap = Duration::from_millis(fix_key_gap_ms());
-        // Capture the user's keys for the duration. A key or click that already reached the
-        // app after the one being handled means the field no longer ends where the shadow does.
-        if !self.swallow.begin_capture(self.applied) {
-            log::info!("fix not applied: typed ahead of it");
-            // The caller may have started capture (to ask the model first); end it, or the
-            // keys it holds would never be replayed.
-            if self.swallow.capturing() {
-                self.end_capture();
-            }
-            return false;
-        }
         let passed = self.applied;
-        // Let the boundary key that triggered us settle in the target before deleting behind it.
-        std::thread::sleep(Duration::from_millis(fix_pre_delay_ms()));
-        // Ctrl, Alt or Win held would turn Backspace into delete-word or a shortcut, and a key
-        // or click that got past the capture may have moved the caret: either way the planned
-        // edit no longer matches the field. Ctrl+Alt+Z (revert) is usually still being
-        // released here, so give the modifiers a moment.
+        // Ctrl, Alt or Win held would turn Backspace into delete-word or a shortcut. Ctrl+Alt+Z
+        // (revert) is usually still being released here, so give the modifiers a moment.
         let wait_until = Instant::now() + Duration::from_millis(500);
         while cc_inject::shortcut_modifier_held() && self.swallow.passed() == passed && Instant::now() < wait_until {
             std::thread::sleep(Duration::from_millis(10));
         }
+        // Hold the user's keys while the edit goes in. A key or click that already reached the
+        // app after the one being handled means the field no longer ends where the shadow does.
+        if !self.swallow.begin_capture(passed) {
+            self.dropped("edit", "typed ahead of it");
+            return false;
+        }
+        // Let the boundary key that triggered us settle in the target before deleting behind it.
+        std::thread::sleep(Duration::from_millis(fix_pre_delay_ms()));
         if cc_inject::shortcut_modifier_held() || self.swallow.passed() != passed {
-            log::info!("fix not applied: a shortcut key is held or the caret may have moved");
+            self.dropped("edit", "a shortcut key is held or the caret may have moved");
             self.end_capture();
             return false;
         }
         if !self.in_terminal && !self.field_ends_with(delete) {
-            log::info!("fix not applied: the field does not end with the word");
+            self.dropped("edit", "the field does not end with the word");
             self.end_capture();
             return false;
         }
@@ -1143,6 +1128,7 @@ impl App {
         self.text_hwnd = self.last_hwnd;
         let field = fixgate::field_text(&field);
         if fixgate::same_tail(&field, self.shadow.text()) {
+            self.trace.say("checked", &self.last_exe, 0, "ok");
             self.record_fix_check(check.event_id, true);
             return;
         }
@@ -1158,6 +1144,7 @@ impl App {
             fixgate::shape(self.shadow.text()),
             fixgate::PAUSE.as_secs()
         );
+        self.trace.say("checked", &self.last_exe, 0, "failed");
         self.record_fix_check(check.event_id, false);
         self.breaker.trip(check.hwnd, Instant::now());
         self.tray.set_status("Auto-fix paused here for a minute: a fix did not land as expected");
@@ -1180,6 +1167,7 @@ impl App {
                         self.last_exe, l.failed, l.checked
                     );
                     log::warn!("{line}");
+                    self.trace.say("autooff", &self.last_exe, 0, "");
                     self.tray.set_status(&line);
                 }
                 self.landing.insert(self.last_exe.clone(), l);
@@ -1202,7 +1190,7 @@ impl App {
             return;
         }
         let keys = std::mem::take(&mut self.replay);
-        log::debug!("replay {keys:?}");
+        log::debug!("replay {} keys", keys.chars().count());
         for c in keys.chars() {
             let ev = match c {
                 '\u{8}' => {
@@ -1240,7 +1228,7 @@ impl App {
             if let Err(e) = self.dict.save(&self.dict_path) {
                 log::warn!("dictionary save failed: {e}");
             }
-            log::info!("added {:?} to the personal dictionary", fix.original);
+            log::info!("added a word to the personal dictionary");
         }
         self.pending_fix_event = None;
         self.outcome(fix.event_id, Outcome::Reverted);
@@ -1251,13 +1239,24 @@ impl App {
         if let Err(e) = self.auto.save(&self.auto_path) {
             log::warn!("autocorrect save failed: {e}");
         }
-        log::info!("reverted {:?} -> {:?}", fix.replacement, fix.original);
+        log::info!("fix undone");
+        self.trace.say("undone", &self.last_exe, fix.original.chars().count(), "");
     }
 
     /// `seq`: how many keys and clicks had reached the app with this event; events replayed
     /// from a capture pass `self.applied`.
     fn on_key(&mut self, seq: u64, ev: HookEvent) {
-        log::trace!("key #{seq} {ev:?} ghost_visible={} ghost={:?}", self.ghost_visible, self.ghost);
+        log::trace!("key #{seq} {} ghost_visible={}", logfile::kind(&ev), self.ghost_visible);
+        self.hides = match ev {
+            HookEvent::Esc => "esc",
+            HookEvent::Click => "click",
+            _ => "key",
+        };
+        self.handle_key(seq, ev);
+        self.hides = "other";
+    }
+
+    fn handle_key(&mut self, seq: u64, ev: HookEvent) {
         // The event's own key went to the app (Tab and Esc reach it only with no ghost).
         let reached_app = seq > self.applied;
         // A skipped number is input that reached the app with no event: a dead key, another
@@ -1274,6 +1273,7 @@ impl App {
         }
         if !self.active() {
             // Keys typed while paused are not tracked, so the shadow no longer matches.
+            self.planned = None;
             self.cancel_ghost();
             self.shadow.reset_unknown();
             return;
@@ -1284,6 +1284,9 @@ impl App {
         }
         self.last_key = Instant::now();
         let modifier_only = matches!(ev, HookEvent::Other(vk) if is_modifier_vk(vk));
+        if !modifier_only {
+            self.withdraw_planned();
+        }
         if self.last_fix.is_some() && !modifier_only && ev != HookEvent::RevertRequested {
             self.last_fix = None;
             self.swallow.set_revert_until(0);
@@ -1382,7 +1385,7 @@ impl App {
             return;
         }
         if self.need_space && !self.raw.is_empty() && !self.raw.starts_with(char::is_whitespace) {
-            log::debug!("continuation glued to the last word, dropped: {:?}", self.raw);
+            log::debug!("continuation glued to the last word, dropped");
             self.cancel_ghost();
             return;
         }
@@ -1390,23 +1393,20 @@ impl App {
         let candidate = self.raw.trim_start();
         let ghost = if self.heal.is_empty() {
             if self.need_space { candidate.to_string() } else { self.raw.clone() }
-        } else if candidate.len() < self.heal.len() {
-            if self.heal.to_lowercase().starts_with(&candidate.to_lowercase()) {
-                return; // still consistent, wait for more
-            }
-            log::debug!("healing mismatch {:?} vs {:?}", candidate, self.heal);
-            self.cancel_ghost();
-            return;
-        } else if candidate.to_lowercase().starts_with(&self.heal.to_lowercase()) {
-            candidate[self.heal.len()..].to_string()
         } else {
-            log::debug!("healing mismatch {:?} vs {:?}", candidate, self.heal);
-            self.cancel_ghost();
-            return;
+            match ghost::heal(candidate, &self.heal) {
+                ghost::Healed::Rest(rest) => rest.to_string(),
+                ghost::Healed::Short => return, // still consistent, wait for more
+                ghost::Healed::Differs => {
+                    log::debug!("the completion does not continue the half-typed word");
+                    self.cancel_ghost();
+                    return;
+                }
+            }
         };
         // What was typed along or accepted from this completion is no longer ghost text.
         let Some(ghost) = ghost.strip_prefix(self.consumed.as_str()).map(str::to_string) else {
-            log::debug!("completion no longer matches what was typed: {:?}", self.raw);
+            log::debug!("completion no longer matches what was typed");
             self.cancel_ghost();
             return;
         };
@@ -1417,7 +1417,7 @@ impl App {
         if self.tok_count >= 3 {
             let conf = (self.logprob_sum / self.tok_count as f32).exp();
             if conf < self.min_conf {
-                log::debug!("low confidence {conf:.2} < {:.2}, hidden: {:?}", self.min_conf, self.raw);
+                log::debug!("low confidence {conf:.2} < {:.2}, hidden", self.min_conf);
                 self.cancel_ghost();
                 return;
             }
@@ -1439,8 +1439,8 @@ impl App {
         match result {
             Ok(c) => {
                 log::info!(
-                    "completion: {:?} logprob={:?} prompt_ms={:.0} predicted_ms={:.0}",
-                    c.text,
+                    "completion: {} characters logprob={:?} prompt_ms={:.0} predicted_ms={:.0}",
+                    c.text.chars().count(),
                     c.mean_logprob,
                     c.prompt_ms,
                     c.predicted_ms
@@ -1510,7 +1510,11 @@ impl App {
                 let _ = std::process::Command::new("explorer.exe").arg(&self.profile).spawn();
             }
             TrayEvent::ShowMetrics => self.refresh_status(true),
-            TrayEvent::Model(id) => self.switch_model(&id),
+            TrayEvent::Model(id) => {
+                if cc_engine::model_spec(&id).is_some() && (id != self.model_id || !self.engine_ready) {
+                    self.engine.load(&id);
+                }
+            }
             TrayEvent::IconClick => self.windows.toggle_flyout(&self.ui.url("flyout")),
             TrayEvent::OpenDashboard => self.windows.open_dashboard(&self.ui.url("dashboard")),
             TrayEvent::Quit => {
@@ -1518,6 +1522,82 @@ impl App {
                 std::process::exit(0);
             }
         }
+        self.push_state();
+    }
+
+    fn on_engine(&mut self, event: Event) {
+        match event {
+            Event::Token { gen, text, logprob } => self.on_token(gen, text, logprob),
+            Event::Done { gen, result } => self.on_done(gen, result),
+            Event::Status(status) => self.on_engine_status(status),
+        }
+    }
+
+    fn on_engine_status(&mut self, status: Status) {
+        let was_ready = self.engine_ready;
+        match status {
+            Status::Fetching(line) => {
+                log::info!("{line}");
+                if !self.engine_ready {
+                    self.engine_line = line.clone();
+                }
+                self.tray.set_status(&line);
+                self.push_ui_settings();
+                return;
+            }
+            Status::Starting { model } => {
+                self.engine_ready = false;
+                self.engine_line = format!("Loading {}", cc_engine::model_label(&model));
+                self.trace.say("engine", "", 0, "restarting");
+            }
+            Status::Ready { model } => {
+                self.engine_ready = true;
+                self.engine_line.clear();
+                self.trace.say("engine", "", 0, "up");
+                self.trace.say("ready", "", 0, "");
+                if model != self.model_id {
+                    self.model_id = model;
+                    self.save_settings();
+                }
+            }
+            Status::Down { why, tries, retry } => {
+                self.engine_ready = false;
+                self.engine_line = match retry {
+                    Some(pause) => format!("Suggestions off: {}; next try in {} s", brief(&why), pause.as_secs()),
+                    None => format!("Suggestions off: {}; choose the model again to retry", brief(&why)),
+                };
+                log::error!("engine down after {tries} failures in a row: {why}");
+                self.trace.say("engine", "", 0, "down");
+                if !self.engine_box_shown && (retry.is_none() || tries >= 3) {
+                    self.engine_box_shown = true;
+                    let text = format!(
+                        "Suggestions are off because the language model does not run.\n\n{}\n\nTypos are still fixed. {}\n\nLog: {}",
+                        why.chars().take(600).collect::<String>(),
+                        if retry.is_some() { "CaseComplete keeps trying." } else { "To try again, choose the model in the tray menu." },
+                        log_path().display()
+                    );
+                    // On its own thread: a modal box here would stall the orchestrator.
+                    std::thread::spawn(move || message_box(&text, MB_ICONWARNING));
+                }
+            }
+            Status::NotChanged { model, why } => {
+                log::warn!("model not changed to {model}: {why}");
+                self.push_state();
+                self.push_ui_settings();
+                self.tray.set_status(&format!("{} could not be loaded: {}", cc_engine::model_label(&model), brief(&why)));
+                return;
+            }
+        }
+        if was_ready && !self.engine_ready {
+            self.cancel_ghost();
+        }
+        self.push_state();
+        self.push_ui_settings();
+        self.refresh_status(true);
+    }
+
+    /// Shows the live settings in the tray menu.
+    fn push_state(&self) {
         self.tray.set_state(&TrayState {
             enabled: self.enabled,
             auto_fix_level: level_name(&self.auto_level),
@@ -1526,60 +1606,8 @@ impl App {
         });
     }
 
-    /// Downloads the model if needed and restarts the engine on it. On failure the
-    /// previous model is brought back.
-    fn switch_model(&mut self, id: &str) {
-        if id == self.model_id || cc_engine::model_spec(id).is_none() {
-            return;
-        }
-        self.cancel_ghost();
-        let previous = self.model_id.clone();
-        self.sidecar = None;
-        match self.start_engine(id) {
-            Ok(()) => {
-                self.model_id = id.to_string();
-                self.save_settings();
-                self.refresh_status(true);
-            }
-            Err(e) => {
-                log::warn!("switching to {id} failed: {e:#}; back to {previous}");
-                self.tray.set_status(&format!("Model switch failed: {e}"));
-                if let Err(e) = self.start_engine(&previous) {
-                    log::error!("restarting {previous} failed: {e:#}");
-                }
-            }
-        }
-    }
-
-    fn start_engine(&mut self, id: &str) -> anyhow::Result<()> {
-        let root = self.root.clone();
-        let tray = &self.tray;
-        let label = cc_engine::model_spec(id).map_or(id, |m| m.label);
-        tray.set_status(&format!("Loading {label}"));
-        let sidecar = self.rt.block_on(async {
-            let mut last = Instant::now() - Duration::from_secs(5);
-            let assets = cc_engine::ensure_assets_for(&root, id, |what, done, total| {
-                if last.elapsed() >= Duration::from_secs(2) {
-                    last = Instant::now();
-                    let line = match total {
-                        Some(t) => format!("{what}: {} / {} MB", done >> 20, t >> 20),
-                        None => format!("{what}: {} MB", done >> 20),
-                    };
-                    log::info!("{line}");
-                    tray.set_status(&line);
-                }
-            })
-            .await
-            .context("ensure assets")?;
-            Sidecar::start(&assets, PORT).await.context("start llama-server")
-        })?;
-        log::info!("engine ready: {} ({label})", sidecar.base_url());
-        self.sidecar = Some(sidecar);
-        Ok(())
-    }
-
     fn refresh_status(&mut self, log_it: bool) {
-        self.last_status = Instant::now();
+        self.last_status = Some(Instant::now());
         let day_ago = unix_ms() - 24 * 3600 * 1000;
         match self.store.metrics(Some(day_ago)) {
             Ok(m) => {
@@ -1587,8 +1615,8 @@ impl App {
                     "Off"
                 } else if self.paused_until.is_some_and(|t| Instant::now() < t) {
                     "Paused"
-                } else if self.sidecar.is_none() {
-                    "Completions off (model not loaded)"
+                } else if !self.engine_ready {
+                    &self.engine_line
                 } else {
                     "Ready"
                 };
@@ -1609,7 +1637,7 @@ impl App {
     }
 
     fn run_tuning(&mut self) {
-        self.last_tune = Instant::now();
+        self.last_tune = Some(Instant::now());
         // Week-old fix checks age out, which can give an app its auto-fix back.
         self.landing.clear();
         match self.store.expire_pending(24 * 3600 * 1000) {
@@ -1631,7 +1659,7 @@ impl App {
     }
 
     fn refresh_style(&mut self) {
-        self.style_refreshed = Instant::now();
+        self.style_refreshed = Some(Instant::now());
         let app = if self.last_exe.is_empty() { None } else { Some(self.last_exe.as_str()) };
         match self.store.recent_accepted(6, app) {
             Ok(lines) => {
@@ -1658,13 +1686,13 @@ impl App {
                 self.outcome(id, Outcome::Kept);
             }
         }
-        if self.last_status.elapsed() >= STATUS_EVERY {
+        if due(self.last_status, STATUS_EVERY) {
             self.refresh_status(false);
         }
-        if self.last_tune.elapsed() >= TUNE_EVERY {
+        if due(self.last_tune, TUNE_EVERY) {
             self.run_tuning();
         }
-        if self.style_refreshed.elapsed() >= STYLE_EVERY {
+        if due(self.style_refreshed, STYLE_EVERY) {
             self.refresh_style();
         }
         if let Some(at) = self.replay_at {
@@ -1695,7 +1723,12 @@ impl App {
                 self.resync();
             }
         }
-        if self.pending && self.last_key.elapsed() >= DEBOUNCE {
+        if self.planned_is_due() && !self.keys_in_flight() {
+            if let Some(p) = self.planned.take() {
+                self.try_fix(p);
+            }
+        }
+        if self.pending && self.planned.is_none() && self.last_key.elapsed() >= DEBOUNCE {
             self.request_completion();
         }
     }
@@ -1705,13 +1738,24 @@ fn run(rx: Receiver<Msg>, mut app: App) {
     loop {
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(Msg::Key(seq, ev)) => app.on_key(seq, ev),
-            Ok(Msg::Token { gen, text, logprob }) => app.on_token(gen, text, logprob),
-            Ok(Msg::Done { gen, result }) => app.on_done(gen, result),
+            Ok(Msg::Engine(event)) => app.on_engine(event),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
         app.tick();
     }
+}
+
+/// Whether something done every `every` is to be done now. `last` is None before the first
+/// time: an `Instant` cannot stand for a time before Windows started, so there is no "long
+/// ago" to begin with.
+fn due(last: Option<Instant>, every: Duration) -> bool {
+    last.is_none_or(|t| t.elapsed() >= every)
+}
+
+/// The first line of an error, short enough for the tray.
+fn brief(why: &str) -> String {
+    why.lines().next().unwrap_or_default().trim_end_matches(':').chars().take(100).collect()
 }
 
 /// Runaway output such as `100000000000` or `aaaaaaa` is never worth showing.
@@ -1745,21 +1789,35 @@ fn data_root() -> PathBuf {
     base.join("CaseComplete")
 }
 
-/// A windowed app has no stderr, so an error returned from `main` would vanish without a
-/// trace: it is logged and shown in a message box instead.
+/// A windowed app has no stderr, so an error returned from `main`, or a panic on its thread,
+/// would vanish without a trace: it is logged and shown in a message box instead.
 fn main() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        log::error!("panic: {info}");
+        let payload = info.payload();
+        let message = payload.downcast_ref::<&str>().copied().or(payload.downcast_ref::<String>().map(String::as_str));
+        let place = info.location().map(ToString::to_string).unwrap_or_default();
+        log::error!("panic at {place}: {}", logfile::panic_text(message.unwrap_or_default()));
         default_hook(info);
     }));
-    if let Err(e) = start() {
-        log::error!("fatal: {e:#}");
-        message_box(
-            &format!("CaseComplete could not start.\n\n{e:#}\n\nLog: {}", log_path().display()),
-            MB_ICONERROR,
-        );
-        std::process::exit(1);
+    let problem = match std::panic::catch_unwind(start) {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => {
+            log::error!("fatal: {e:#}");
+            format!("CaseComplete could not start.\n\n{e:#}")
+        }
+        Err(_) => "CaseComplete stopped because of an internal error.".to_string(),
+    };
+    message_box(&format!("{problem}\n\nLog: {}", log_path().display()), MB_ICONERROR);
+    std::process::exit(1);
+}
+
+/// Whether this is the only copy of the app. Two would both edit the same field. The mutex is
+/// left open: it lasts as long as the process, and tells other programs that the app runs.
+fn only_copy() -> bool {
+    // SAFETY: plain Win32 calls; GetLastError is read right after the call it is about.
+    unsafe {
+        CreateMutexW(None, false, w!("Local\\CaseComplete")).is_err() || GetLastError() != ERROR_ALREADY_EXISTS
     }
 }
 
@@ -1775,10 +1833,14 @@ fn message_box(text: &str, icon: MESSAGEBOX_STYLE) {
 }
 
 fn start() -> anyhow::Result<()> {
+    if !only_copy() {
+        message_box("CaseComplete is already running. Its icon is in the system tray.", MB_ICONINFORMATION);
+        return Ok(());
+    }
     let root = data_root();
     std::fs::create_dir_all(&root)?;
     // A windowed app: no console unless CC_CONSOLE=1 asks for one; otherwise the log
-    // goes to %LOCALAPPDATA%\CaseComplete\casecomplete.log (truncated past 5 MB).
+    // goes to %LOCALAPPDATA%\CaseComplete\casecomplete.log (started over past 5 MB).
     let mut logger = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
     if std::env::var_os("CC_CONSOLE").is_some() {
         // SAFETY: plain Win32 call; failure only means a console already exists.
@@ -1786,20 +1848,19 @@ fn start() -> anyhow::Result<()> {
             let _ = windows::Win32::System::Console::AllocConsole();
         }
     } else {
-        let path = log_path();
-        if std::fs::metadata(&path).map_or(false, |m| m.len() > 5 << 20) {
-            let _ = std::fs::remove_file(&path);
-        }
-        let log = std::fs::OpenOptions::new().create(true).append(true).open(&path).context("open log file")?;
+        let log = logfile::open(&log_path()).context("open log file")?;
         logger.target(env_logger::Target::Pipe(Box::new(log)));
     }
     logger.init();
     log::info!("CaseComplete {} starting", env!("CARGO_PKG_VERSION"));
 
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-
     let (tx, rx) = unbounded::<Msg>();
-    let engine = spawn_engine(CompletionClient::new(&sidecar_url()), CompletionClient::unpooled(&sidecar_url()), tx.clone());
+    let engine = {
+        let tx = tx.clone();
+        Engine::spawn(root.clone(), move |event| {
+            let _ = tx.send(Msg::Engine(event));
+        })?
+    };
 
     let overlay = Overlay::new().context("overlay")?;
     let swallow = Arc::new(SwallowState::default());
@@ -1850,7 +1911,6 @@ fn start() -> anyhow::Result<()> {
     let (ui_tx, ui_cmds) = unbounded::<UiCommand>();
     let ui = UiServer::start(&profile.join("events.db"), &profile, ui_state.clone(), ui_tx).context("ui server")?;
     let windows = Windows::new().context("ui windows")?;
-    log::info!("dashboard: {}", ui.url("dashboard"));
     // Demotions and undone pairs from earlier sessions; tuning only reports new demotions.
     let demoted: HashSet<String> = store.demoted_rules().unwrap_or_default().into_iter().collect();
     let undone: HashSet<(String, String)> = store.undone_pairs().unwrap_or_default().into_iter().collect();
@@ -1860,7 +1920,6 @@ fn start() -> anyhow::Result<()> {
             log::warn!("autocorrect save failed: {e}");
         }
     }
-    let long_ago = Instant::now() - Duration::from_secs(24 * 3600);
     let mut app = App {
         store,
         tray,
@@ -1868,8 +1927,11 @@ fn start() -> anyhow::Result<()> {
         root: root.clone(),
         policy,
         model_id: model_id.clone(),
-        rt,
-        sidecar: None,
+        engine,
+        engine_ready: false,
+        engine_line: "Starting".into(),
+        engine_box_shown: false,
+        trace: Trace::from_env(),
         denied_hwnd: 0,
         ui_state,
         ui,
@@ -1893,9 +1955,9 @@ fn start() -> anyhow::Result<()> {
         logprob_sum: 0.0,
         min_conf: std::env::var("CC_MIN_CONFIDENCE").ok().and_then(|v| v.parse().ok()).unwrap_or(settings.min_confidence),
         style_lines: Vec::new(),
-        style_refreshed: long_ago,
-        last_tune: long_ago,
-        last_status: long_ago,
+        style_refreshed: None,
+        last_tune: None,
+        last_status: None,
         checker: Checker::new(),
         dict: PersonalDictionary::load(&dict_path),
         auto,
@@ -1904,6 +1966,7 @@ fn start() -> anyhow::Result<()> {
         dict_path,
         auto_level,
         last_fix: None,
+        planned: None,
         fix_check: None,
         breaker: fixgate::Breaker::default(),
         replay: String::new(),
@@ -1917,6 +1980,7 @@ fn start() -> anyhow::Result<()> {
         applied: 0,
         ghost: String::new(),
         ghost_visible: false,
+        hides: "other",
         consumed: String::new(),
         gen: 0,
         cancel: CancellationToken::new(),
@@ -1926,7 +1990,6 @@ fn start() -> anyhow::Result<()> {
         first_token_logged: false,
         swallow,
         overlay,
-        engine,
         style: GhostStyle::default(),
         last_exe: String::new(),
         last_hwnd: 0,
@@ -1935,17 +1998,8 @@ fn start() -> anyhow::Result<()> {
         landing: HashMap::new(),
         in_terminal: false,
     };
-    if let Err(e) = app.start_engine(&model_id) {
-        // Corrections need no model, so a failed download (blocked network, a proxy
-        // certificate we don't trust) turns completion off instead of ending the app.
-        log::error!("engine failed to start: {e:#}");
-        let text = format!(
-            "CaseComplete is running in the system tray, but completions are off because the model could not be loaded.\n\n{e:#}\n\nCorrections still work. Restart CaseComplete to try again.\n\nLog: {}",
-            log_path().display()
-        );
-        // On its own thread: a modal box here would stall the orchestrator.
-        std::thread::spawn(move || message_box(&text, MB_ICONWARNING));
-    }
+    // Loads on the engine's own thread: typos are fixed, and the tray answers, meanwhile.
+    app.engine.load(&model_id);
     app.run_tuning();
     app.push_ui_settings();
     app.refresh_status(true);
@@ -1975,11 +2029,23 @@ fn fix_key_gap_ms() -> u64 {
     *GAP.get_or_init(|| std::env::var("CC_FIX_KEY_GAP_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(12))
 }
 
-/// CC_INJECT=type uses KEYEVENTF_UNICODE SendInput; the default pastes via the clipboard,
-/// which Windows 11 Notepad does not garble.
-fn use_paste() -> bool {
-    static PASTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *PASTE.get_or_init(|| std::env::var("CC_INJECT").map_or(true, |v| v != "type"))
+/// How an accepted suggestion is written.
+#[derive(Clone, Copy)]
+enum Accept {
+    Keys,
+    Unicode,
+    Paste,
+}
+
+/// CC_INJECT: real key presses unless it says `type` (KEYEVENTF_UNICODE, which Windows 11
+/// Notepad garbles) or `paste` (through the clipboard).
+fn accept_mode() -> Accept {
+    static MODE: std::sync::OnceLock<Accept> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("CC_INJECT").as_deref() {
+        Ok("type") => Accept::Unicode,
+        Ok("paste") => Accept::Paste,
+        _ => Accept::Keys,
+    })
 }
 
 /// How long the target app may take to drain `chars` injected key events before we touch
@@ -1997,6 +2063,20 @@ fn is_modifier_vk(vk: u32) -> bool {
     matches!(vk, 0x10 | 0x11 | 0x12 | 0x14 | 0x5B | 0x5C | 0xA0..=0xA5)
 }
 
-fn sidecar_url() -> String {
-    format!("http://127.0.0.1:{PORT}")
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_task_never_done_is_due_even_right_after_windows_started() {
+        assert!(due(None, Duration::from_secs(24 * 3600)));
+        assert!(!due(Some(Instant::now()), Duration::from_secs(3600)));
+        assert!(due(Some(Instant::now()), Duration::ZERO));
+    }
+
+    #[test]
+    fn the_tray_gets_the_first_line_of_an_error() {
+        assert_eq!(brief("llama-server exited during startup (exit code: 1):\nggml_cuda_init: failed"), "llama-server exited during startup (exit code: 1)");
+        assert_eq!(brief(&"x".repeat(500)).len(), 100);
+    }
 }
