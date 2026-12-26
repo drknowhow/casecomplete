@@ -122,11 +122,13 @@ impl Engine {
             fetch,
             limits,
             emit: Arc::new(on_event),
+            current: None,
             server: None,
-            work: None,
-            retry: None,
-            previous: None,
+            retry_at: None,
+            before: None,
             refused: None,
+            download: None,
+            work: None,
             failures: 0,
             open_since: Arc::default(),
         };
@@ -157,9 +159,15 @@ impl Engine {
     }
 }
 
-struct Server {
-    model: String,
+/// A model whose files are there.
+struct Model {
+    name: String,
     assets: Assets,
+    /// It has answered in this run of the app.
+    worked: bool,
+}
+
+struct Server {
     sidecar: Sidecar,
     complete: CompletionClient,
     ask: CompletionClient,
@@ -167,25 +175,29 @@ struct Server {
 }
 
 enum Work {
-    Fetched { model: String, assets: Result<Assets> },
-    Started { model: String, assets: Assets, sidecar: Result<Sidecar> },
+    Started(Result<Sidecar>),
     Probed(bool),
 }
+
+/// Something under way; dropping it abandons it.
+type Pending<T> = Option<Pin<Box<dyn Future<Output = T> + Send>>>;
 
 struct Keeper {
     fetch: Fetch,
     limits: Limits,
     emit: Arc<dyn Fn(Event) + Send + Sync>,
+    /// The model that answers, starts, or waits for `retry_at` to be started again.
+    current: Option<Model>,
     server: Option<Server>,
-    /// The download, start or test that runs now. Replacing it abandons it, and a server that
-    /// was starting ends with it.
-    work: Option<Pin<Box<dyn Future<Output = Work> + Send>>>,
-    /// When to start which model again after a failure.
-    retry: Option<(Instant, String, Assets)>,
-    /// The model that answered before a change, until the new one does.
-    previous: Option<(String, Assets)>,
+    retry_at: Option<Instant>,
+    /// The model that answered before `current`, until that has started once.
+    before: Option<Model>,
     /// The model that did not start, and why, while the one before it is brought back.
     refused: Option<(String, String)>,
+    /// Apart from `work`, so that `current` is kept running during a long download.
+    download: Pending<(String, Result<Assets>)>,
+    /// The start or the test of the current model's server.
+    work: Pending<Work>,
     failures: usize,
     /// When the oldest question was asked that no answer has come after. A withdrawn question
     /// counts too: typing withdraws nearly all of them, also when the server is silent.
@@ -194,6 +206,7 @@ struct Keeper {
 
 enum Step {
     Cmd(Cmd),
+    Fetched(String, Result<Assets>),
     Work(Work),
     Tick,
 }
@@ -208,11 +221,16 @@ impl Keeper {
                     Some(cmd) => Step::Cmd(cmd),
                     None => return,
                 },
+                (model, assets) = next(&mut self.download) => Step::Fetched(model, assets),
                 done = next(&mut self.work) => Step::Work(done),
                 _ = tick.tick() => Step::Tick,
             };
             match step {
                 Step::Cmd(cmd) => self.on_cmd(cmd),
+                Step::Fetched(model, assets) => {
+                    self.download = None;
+                    self.on_fetched(model, assets);
+                }
                 Step::Work(done) => {
                     self.work = None;
                     self.on_work(done);
@@ -229,18 +247,15 @@ impl Keeper {
     fn on_cmd(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Load(model) => {
-                self.work = None;
-                self.retry = None;
-                self.refused = None;
-                self.failures = 0;
-                if self.server.as_ref().is_some_and(|s| s.model == model) {
+                self.download = None;
+                if self.server.is_some() && self.current.as_ref().is_some_and(|c| c.name == model) {
                     self.status(Status::Ready { model });
                     return;
                 }
                 let emit = self.emit.clone();
                 let progress: Progress = Box::new(move |line| emit(Event::Status(Status::Fetching(line))));
                 let assets = (self.fetch)(model.clone(), progress);
-                self.work = Some(Box::pin(async move { Work::Fetched { model, assets: assets.await } }));
+                self.download = Some(Box::pin(async move { (model, assets.await) }));
             }
             Cmd::Complete { gen, prompt, n_predict, cancel } => {
                 let Some(client) = self.server.as_ref().map(|s| s.complete.clone()) else { return };
@@ -286,32 +301,40 @@ impl Keeper {
         self.open_since.clone()
     }
 
-    fn on_work(&mut self, done: Work) {
-        match done {
-            Work::Fetched { model, assets: Ok(assets) } => {
-                if let Some(old) = self.server.take() {
-                    self.previous = Some((old.model.clone(), old.assets.clone()));
-                }
-                self.start(model, assets);
+    fn on_fetched(&mut self, name: String, assets: Result<Assets>) {
+        match assets {
+            Ok(assets) => {
+                let old = self.current.replace(Model { name, assets, worked: false });
+                self.before = old.filter(|old| old.worked && Some(&old.name) != self.current.as_ref().map(|c| &c.name));
+                self.server = None;
+                self.refused = None;
+                self.failures = 0;
+                self.start();
             }
-            Work::Fetched { model, assets: Err(e) } => {
+            Err(e) => {
                 let why = format!("{e:#}");
-                log::warn!("{model}: files not available: {why}");
-                if self.server.is_some() {
-                    self.status(Status::NotChanged { model, why });
+                log::warn!("{name}: files not available: {why}");
+                if self.current.is_some() {
+                    self.status(Status::NotChanged { model: name, why });
                 } else {
                     self.failures += 1;
                     self.status(Status::Down { why, tries: self.failures, retry: None });
                 }
             }
-            Work::Started { model, assets, sidecar: Ok(sidecar) } => {
+        }
+    }
+
+    fn on_work(&mut self, done: Work) {
+        match done {
+            Work::Started(Ok(sidecar)) => {
+                let Some(current) = &mut self.current else { return };
+                current.worked = true;
+                let model = current.name.clone();
                 let url = sidecar.base_url();
                 log::info!("engine ready: {model} at {url}");
                 answered(&self.open_since);
-                self.previous = None;
+                self.before = None;
                 self.server = Some(Server {
-                    model: model.clone(),
-                    assets,
                     complete: CompletionClient::with_deadline(&url, self.limits.silence),
                     ask: CompletionClient::unpooled(&url, self.limits.silence),
                     sidecar,
@@ -322,38 +345,25 @@ impl Keeper {
                     self.status(Status::NotChanged { model, why });
                 }
             }
-            Work::Started { model, assets, sidecar: Err(e) } => {
+            Work::Started(Err(e)) => {
                 let why = format!("{e:#}");
-                match self.previous.take() {
-                    Some((old, old_assets)) if old != model => {
-                        log::warn!("{model} did not start: {why}; back to {old}");
-                        self.refused = Some((model, why));
-                        self.start(old, old_assets);
-                    }
-                    _ => self.failed(model, assets, why),
-                }
+                let Some(before) = self.before.take() else { return self.failed(why) };
+                log::warn!("back to {}: {why}", before.name);
+                self.refused = self.current.replace(before).map(|c| (c.name, why));
+                self.start();
             }
             Work::Probed(true) => answered(&self.open_since),
-            Work::Probed(false) => {
-                if let Some(server) = self.server.take() {
-                    self.lost(server, "the model server stopped answering".into());
-                }
-            }
+            Work::Probed(false) => self.lost("the model server stopped answering".into()),
         }
     }
 
     fn on_tick(&mut self) {
-        if self.retry.as_ref().is_some_and(|(at, ..)| Instant::now() >= *at) {
-            if let Some((_, model, assets)) = self.retry.take() {
-                self.start(model, assets);
-            }
+        if self.retry_at.is_some_and(|at| Instant::now() >= at) {
+            self.start();
         }
         let Some(server) = self.server.as_mut() else { return };
         if let Some(status) = server.sidecar.exited() {
-            if let Some(server) = self.server.take() {
-                self.lost(server, format!("the model server ended ({status})"));
-            }
-            return;
+            return self.lost(format!("the model server ended ({status})"));
         }
         let open = *self.open_since.lock().unwrap_or_else(|p| p.into_inner());
         if self.work.is_none() && open.is_some_and(|t| t.elapsed() >= self.limits.stalled) {
@@ -365,38 +375,41 @@ impl Keeper {
         }
     }
 
-    fn start(&mut self, model: String, assets: Assets) {
-        self.status(Status::Starting { model: model.clone() });
+    /// Starts the current model's server, in place of any start or test under way.
+    fn start(&mut self) {
+        self.retry_at = None;
+        let Some(current) = &self.current else { return };
+        let assets = current.assets.clone();
+        self.status(Status::Starting { model: current.name.clone() });
         self.work = Some(Box::pin(async move {
-            let sidecar = Sidecar::start(&assets, free_port()).await.context("start llama-server");
-            Work::Started { model, assets, sidecar }
+            Work::Started(Sidecar::start(&assets, free_port()).await.context("start llama-server"))
         }));
     }
 
-    /// A server that was answering no longer does.
-    fn lost(&mut self, server: Server, why: String) {
+    /// The server that was answering no longer does.
+    fn lost(&mut self, why: String) {
+        let Some(server) = self.server.take() else { return };
+        self.work = None;
         if server.since.elapsed() >= self.limits.stable {
             self.failures = 0;
         }
-        let (model, assets) = (server.model.clone(), server.assets.clone());
         drop(server);
-        // A probe asks the server that is gone; a download goes on, and its model starts next.
-        self.failed(model, assets, why);
+        self.failed(why);
     }
 
-    fn failed(&mut self, model: String, assets: Assets, why: String) {
+    fn failed(&mut self, why: String) {
         let pauses = &self.limits.pauses;
         let pause = pauses.get(self.failures).or(pauses.last()).copied().unwrap_or_default();
         self.failures += 1;
-        log::warn!("{model}: {why}; next start in {pause:?}");
-        self.retry = Some((Instant::now() + pause, model, assets));
+        log::warn!("{why}; next start in {pause:?}");
+        self.retry_at = Some(Instant::now() + pause);
         self.status(Status::Down { why, tries: self.failures, retry: Some(pause) });
     }
 }
 
-async fn next(work: &mut Option<Pin<Box<dyn Future<Output = Work> + Send>>>) -> Work {
-    match work {
-        Some(work) => work.await,
+async fn next<T>(pending: &mut Pending<T>) -> T {
+    match pending {
+        Some(pending) => pending.await,
         None => std::future::pending().await,
     }
 }
