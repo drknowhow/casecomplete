@@ -275,6 +275,7 @@ fn settings_round_trip_and_commands() {
     assert_eq!(s["enabled"], true);
     assert_eq!(s["min_confidence"], 0.12);
     assert_eq!(s["models"][1]["id"], "qwen2.5-0.5b");
+    assert_eq!(s["version"], env!("CARGO_PKG_VERSION"));
 
     let (status, s) = e.call(
         "POST",

@@ -1794,6 +1794,7 @@ fn start() -> anyhow::Result<()> {
         logger.target(env_logger::Target::Pipe(Box::new(log)));
     }
     logger.init();
+    log::info!("CaseComplete {} starting", env!("CARGO_PKG_VERSION"));
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
 

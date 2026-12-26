@@ -75,6 +75,7 @@ const POLL_MS: u32 = 100;
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
+const ID_VERSION: &str = "cc-tray.version";
 const ID_STATUS: &str = "cc-tray.status";
 const ID_OPEN_DASHBOARD: &str = "cc-tray.open_dashboard";
 const ID_ENABLED: &str = "cc-tray.enabled";
@@ -248,6 +249,7 @@ impl Ui {
             0
         });
 
+        let version = MenuItem::with_id(ID_VERSION, concat!("CaseComplete ", env!("CARGO_PKG_VERSION")), false, None);
         let status = MenuItem::with_id(ID_STATUS, status_text(&initial.status_line), false, None);
         let open_dashboard = MenuItem::with_id(ID_OPEN_DASHBOARD, "Open dashboard", true, None);
         let enabled = CheckMenuItem::with_id(ID_ENABLED, "Enabled", true, initial.enabled, None);
@@ -279,6 +281,7 @@ impl Ui {
         let sep3 = PredefinedMenuItem::separator();
 
         let menu = Menu::with_items(&[
+            &version,
             &status,
             &open_dashboard,
             &sep1,
@@ -681,6 +684,7 @@ mod tests {
     #[test]
     fn menu_ids_are_unique() {
         let mut ids = vec![
+            ID_VERSION,
             ID_STATUS,
             ID_OPEN_DASHBOARD,
             ID_ENABLED,
