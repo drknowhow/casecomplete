@@ -85,14 +85,20 @@ mod tests {
     fn panic_messages_do_not_quote_what_was_typed() {
         let typed = "caf\u{e9} hunter2".to_string();
         let (a, b, c, d) = (typed.clone(), typed.clone(), typed.clone(), typed.clone());
-        for message in [
+        // The wording changes between Rust versions, and newer ones quote less.
+        let older = [
+            "byte index 4 is not a char boundary; it is inside '\u{e9}' (bytes 3..5) of `caf\u{e9} hunter2`",
+            "end byte index 99 is out of bounds of `caf\u{e9} hunter2`",
+            "begin <= end (3 <= 1) when slicing `caf\u{e9} hunter2`",
+        ];
+        let from_this_rust = [
             message_of(move || drop(typed[..4].to_string())),
             message_of(move || drop(a[..99].to_string())),
             message_of(move || drop(b[std::hint::black_box(3)..std::hint::black_box(1)].to_string())),
             message_of(move || Err::<(), _>(c).unwrap()),
             message_of(move || Err::<(), _>(d).expect("the answer")),
-        ] {
-            assert!(message.contains("hunter2"), "this Rust quotes no text any more: {message}");
+        ];
+        for message in older.map(String::from).into_iter().chain(from_this_rust) {
             let kept = panic_text(&message);
             assert!(!kept.contains("hunter2") && !kept.contains('\u{e9}') && !kept.is_empty(), "{kept}");
         }
