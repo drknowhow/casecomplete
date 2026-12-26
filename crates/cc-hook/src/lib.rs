@@ -547,8 +547,10 @@ fn handle_key(msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
         let ctrl = key_down(vk::CONTROL);
         let alt = key_down(vk::MENU);
         let win = key_down(vk::LWIN) || key_down(vk::RWIN);
-        let ghost = state.ghost_visible.load(Ordering::SeqCst) && state.in_window();
-        let in_revert = now_ms() < state.revert_until_ms.load(Ordering::SeqCst) && state.in_window();
+        // The window first: the app turns both off before it names another window.
+        let here = state.in_window();
+        let ghost = here && state.ghost_visible.load(Ordering::SeqCst);
+        let in_revert = here && now_ms() < state.revert_until_ms.load(Ordering::SeqCst);
 
         let (ev, swallow) = decide(vk, ctrl, alt, ghost, in_revert);
         if !is_modifier(vk) && ev != Some(HookEvent::RevertRequested) {
