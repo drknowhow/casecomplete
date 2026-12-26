@@ -60,6 +60,8 @@ fn stand_in(model: &Path, port: u16) {
     let first = !ran.exists();
     std::fs::write(&ran, "").expect("mark the run");
     std::thread::sleep(Duration::from_millis(value("late").unwrap_or(0) as u64));
+    let key = std::env::var("LLAMA_API_KEY").expect("a key");
+    assert_eq!(key.len(), 64);
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind");
     let mut asked = 0;
     for stream in listener.incoming() {
@@ -69,10 +71,14 @@ fn stand_in(model: &Path, port: u16) {
             reply(&mut stream, "{}");
             continue;
         }
-        asked += 1;
         if let Some(n) = value("log") {
             eprintln!("{}", "x".repeat(n));
         }
+        if !request.lines().any(|l| l.eq_ignore_ascii_case(&format!("authorization: Bearer {key}"))) {
+            let _ = write!(stream, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            continue;
+        }
+        asked += 1;
         if first && value("end").is_some_and(|n| asked > n) {
             std::process::exit(1);
         }
@@ -211,7 +217,8 @@ fn logs_a_lot() {
         stream.write_all(b"POST /completion HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}").unwrap();
         let mut got = String::new();
         stream.read_to_string(&mut got).unwrap_or_else(|e| panic!("request {n}: {e}"));
-        assert!(got.contains("chatty"), "request {n}: {got}");
+        // Without the key, as from a web page.
+        assert!(got.starts_with("HTTP/1.1 401"), "request {n}: {got}");
     }
 }
 
