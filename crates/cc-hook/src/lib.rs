@@ -25,7 +25,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -78,6 +78,9 @@ pub struct SwallowState {
     /// Milliseconds since process start; Left/Backspace revert until then. The hook clears
     /// it on the next key, which makes the fix no longer the last thing typed.
     pub revert_until_ms: AtomicU64,
+    /// The top-level window that the ghost and the revert belong to, 0 for any. Programs
+    /// bring other windows to the front with no key or click, and keys there are not ours.
+    window: AtomicIsize,
     /// Bit 0: capture is on, so text keys are swallowed and reported as `Captured` and
     /// cannot interleave with an injection in progress. Above it 31 bits that count the
     /// captured characters, and 32 that count the keys and clicks that reached the app. One
@@ -111,6 +114,14 @@ impl SwallowState {
     }
     pub fn set_revert_until(&self, ms: u64) {
         self.revert_until_ms.store(ms, Ordering::SeqCst);
+    }
+    pub fn set_window(&self, hwnd: isize) {
+        self.window.store(hwnd, Ordering::SeqCst);
+    }
+    fn in_window(&self) -> bool {
+        let window = self.window.load(Ordering::SeqCst);
+        // SAFETY: GetForegroundWindow has no preconditions.
+        window == 0 || window == unsafe { GetForegroundWindow() }.0 as isize
     }
     /// Turns capture on, or keeps it on, if nothing has reached the app since the key or
     /// click numbered `seen`. False means something got through after it, so the text or
@@ -536,8 +547,8 @@ fn handle_key(msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
         let ctrl = key_down(vk::CONTROL);
         let alt = key_down(vk::MENU);
         let win = key_down(vk::LWIN) || key_down(vk::RWIN);
-        let ghost = state.ghost_visible.load(Ordering::SeqCst);
-        let in_revert = now_ms() < state.revert_until_ms.load(Ordering::SeqCst);
+        let ghost = state.ghost_visible.load(Ordering::SeqCst) && state.in_window();
+        let in_revert = now_ms() < state.revert_until_ms.load(Ordering::SeqCst) && state.in_window();
 
         let (ev, swallow) = decide(vk, ctrl, alt, ghost, in_revert);
         if !is_modifier(vk) && ev != Some(HookEvent::RevertRequested) {
@@ -1007,6 +1018,18 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok((1, E::Left)));
         assert!(!feed(WM_KEYDOWN, &back));
         assert_eq!(rx.try_recv(), Ok((2, E::Backspace)));
+    }
+
+    #[test]
+    fn proc_keys_in_another_window_are_let_through() {
+        let (rx, swallow) = install_ctx();
+        swallow.set_window(-1); // no window has this handle, so another one is in front
+        swallow.set_ghost_visible(true);
+        for (n, (key, event)) in [(vk::TAB, E::Tab), (vk::ESCAPE, E::Esc), (vk::BACK, E::Backspace), (vk::LEFT, E::Left)].into_iter().enumerate() {
+            swallow.set_revert_until(now_ms() + 60_000);
+            assert!(!feed(WM_KEYDOWN, &kb(key, 0, 0)));
+            assert_eq!(rx.try_recv(), Ok((n as u64 + 1, event)));
+        }
     }
 
     #[test]
