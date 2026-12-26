@@ -326,7 +326,8 @@
       <div class="brand">${MARK}<span class="wm"><span>CaseComplete</span>${S.page === 'overview' ? '<span class="tagline">Just type.</span>' : ''}</span></div>
       ${items.map(([k, l]) => `<a href="#/dashboard${k === 'overview' ? '' : '/' + k}" class="${S.page === k ? 'on' : ''}"${S.page === k ? ' aria-current="page"' : ''}>${l}</a>`).join('')}
       <div class="side-foot"><span class="stat"><i class="dot ${s.cls}"></i>${s.cls === 'on' ? 'Running' : s.text} · ${esc(modelLabel(st))}</span>
-      <span>Profile: ${esc(profileName(st))} · all local</span></div></nav>`;
+      <span>Profile: ${esc(profileName(st))} · all local</span>
+      ${st.version ? `<span>Version ${esc(st.version)}</span>` : ''}</div></nav>`;
   }
 
   // ---------- flyout ----------
@@ -506,7 +507,8 @@
         <div class="row-line"><div class="t"><span>Start with Windows</span><small>Launch CaseComplete when you sign in.</small></div>
           <button class="sw" role="switch" aria-checked="${!!st.autostart}" aria-label="Start with Windows" data-act="autostart"></button></div>
         <div class="row-line"><div class="t"><span>Profile folder</span><small>${esc(st.profile_dir || '')}</small></div>
-          <button class="btn" data-act="open-profile">Open</button></div>`)}
+          <button class="btn" data-act="open-profile">Open</button></div>
+        <div class="row-line"><div class="t"><span>Version</span><small>CaseComplete ${esc(st.version || 'unknown')}</small></div></div>`)}
       ${card('s6', 'Privacy', 'where the assistant stays off', `
         ${pv.policy_present === false ? '<span class="note">No privacy.toml found in the profile yet.</span>' : ''}
         <span class="note">Apps</span><div class="chips">${(pv.deny_exe || []).map((x) => `<span class="chip">${esc(x)}</span>`).join('') || '<span class="dim">none</span>'}</div>

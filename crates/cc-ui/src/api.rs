@@ -163,6 +163,7 @@ pub(crate) fn settings_json(s: &UiSettings) -> Value {
     let mut v = serde_json::to_value(s).unwrap_or(Value::Null);
     if let Some(o) = v.as_object_mut() {
         o.insert("min_confidence".into(), json!(r3(f64::from(s.min_confidence))));
+        o.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
     }
     v
 }
