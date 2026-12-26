@@ -2,6 +2,7 @@
 //! stops auto-fix in a window where fixes keep going wrong.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use cc_correct::Severity;
@@ -90,6 +91,56 @@ pub fn reject(
 pub fn same_tail(field: &str, shadow: &str) -> bool {
     let (field, shadow) = (comparable(field), comparable(shadow));
     field.ends_with(&shadow[shadow.len().saturating_sub(TAIL)..])
+}
+
+/// Whether `field` differs from the end of `shadow` only by words the app mended itself, as
+/// Notepad's autocorrect does. `fix` is where the last fix stands in the shadow, in
+/// characters: it must read the same in both, with the same word breaks around it. Every
+/// other word is the same too, or a finished one that is unknown in the shadow and has a
+/// known word close to it in the field.
+pub fn mended(field: &str, shadow: &str, fix: &Range<usize>, is_word: impl Fn(&str) -> bool) -> bool {
+    let breaks = |s: &str| s.chars().rev().take_while(|c| c.is_whitespace()).count();
+    if breaks(field) != breaks(shadow) {
+        return false;
+    }
+    let under_way = breaks(shadow) == 0;
+    let len = shadow.chars().count();
+    let now = words(field);
+    let (mut fix_stands, mut found) = (false, false);
+    for (n, (at, typed)) in words(shadow).iter().rev().enumerate() {
+        let is_fix = at.start < fix.end && fix.start < at.end;
+        if !is_fix && len - at.end >= TAIL {
+            break;
+        }
+        let Some((_, now)) = now.iter().rev().nth(n) else { return false };
+        fix_stands |= is_fix && typed == now;
+        // The shadow may begin inside its first word.
+        if typed == now || (!is_fix && at.start == 0 && now.ends_with(typed.as_str())) {
+            continue;
+        }
+        let close = outer_punctuation(typed) == outer_punctuation(now)
+            && cc_correct::edit_distance(word_core(typed), word_core(now)) <= 2;
+        if is_fix || (n == 0 && under_way) || !close || is_word(typed) || !is_word(now) {
+            return false;
+        }
+        found = true;
+    }
+    fix_stands && found
+}
+
+/// The words of `s`, folded like [`comparable`], each with its place in `s` in characters.
+fn words(s: &str) -> Vec<(Range<usize>, String)> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut at = 0;
+    for word in chars.split(|c| c.is_whitespace()) {
+        if !word.is_empty() {
+            let text: String = word.iter().collect();
+            out.push((at..at + word.len(), comparable(&text).iter().collect()));
+        }
+        at += word.len() + 1;
+    }
+    out
 }
 
 /// Field text as UIA gives it, with characters nobody typed turned into spaces one for one,
@@ -467,6 +518,48 @@ mod tests {
         assert!(!same_tail("it does't work ", "it doesn't work "));
         assert!(!same_tail("medge ", "merge "));
         assert!(!same_tail("previousthe ", "previous the "));
+    }
+
+    #[test]
+    fn a_word_the_app_mended_is_no_failed_fix() {
+        let is_word = |w: &str| {
+            ["i", "receive", "the", "mail", "every", "day", "form", "from", "a", "lot"].contains(&word_core(w))
+        };
+        // The last fix is the text between the bars.
+        let mended = |field: &str, shadow: &str| {
+            let parts: Vec<&str> = shadow.split('|').collect();
+            let start = parts[0].chars().count();
+            mended(field, &parts.concat(), &(start..start + parts[1].chars().count()), is_word)
+        };
+        // Notepad mended "recieve", then the app fixed "teh".
+        assert!(mended("I receive the mail every ", "I recieve |the| mail every "));
+        assert!(mended("I receive the mail ev", "I recieve |the| mail ev"), "the next word is under way");
+        assert!(mended("The mail, every day. ", "|the| mail, evrey day. "), "after the fix");
+        assert!(mended("every mail a lot, every ", "evrey mail |a lot|, evrey "), "a fix of two words");
+        assert!(mended("Every day I receive the ", "ery day I recieve |the| "), "the shadow begins inside a word");
+        assert!(mended("\u{e9}t\u{e9} receive the mail ", "\u{e9}t\u{e9} recieve |the| mail "), "places count characters");
+        // Nothing was mended.
+        assert!(!mended("I receive the mail ", "I receive |the| mail "));
+        assert!(!mended("anything", "||"));
+        // The fix itself did not land, whatever happened beside it.
+        assert!(!mended("I mail ", "I |mailx| "), "its last letter is lost, and what is left is a word");
+        assert!(!mended("tthe receive ", "|the| recieve "), "a stray letter in front of it");
+        assert!(!mended("I receive teh mail ", "I recieve |the| mail "));
+        assert!(!mended("I receivethe mail ", "I recieve |the| mail "));
+        assert!(!mended("I receive mail ", "I recieve |the| mail "));
+        assert!(!mended("I receive the, mail ", "I recieve |the| mail "));
+        // Letters beside it suffered.
+        assert!(!mended("I receive the mial ", "I recieve |the| mail "));
+        assert!(!mended("I receive the form ", "I recieve |the| from "), "from was typed right");
+        assert!(!mended("the mail every ", "I recieve |the| mail every "));
+        // The field has not caught up, or the last word is not finished.
+        assert!(!mended("I receive the mail eve", "I recieve |the| mail every"));
+        assert!(!mended("I receive the", "I recieve |the| "));
+        assert!(!mended("I receive the ", "I recieve |the|  "));
+        assert!(!mended("the mail every", "|the| mail evrey"));
+        // Too far back to be compared.
+        let after = "mail every day from the form a lot ";
+        assert!(!mended(&format!("receive {after}the "), &format!("recieve {after}|the| ")));
     }
 
     #[test]

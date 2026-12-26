@@ -13,6 +13,7 @@
 - A fix goes in as one piece, so a click, a shortcut or another window that comes to the front can no longer send part of it elsewhere. If one of them came first, the fix is left out
 - When a program brings another window to the front, Backspace and Tab there no longer undo a fix or take a suggestion that belongs to the window before
 - Notepad could lose letters while a fix or a suggestion went in. Its keys are now spaced out, and so are those of any app where a fix is read back wrong. A click during such a fix stops it, which can leave the word cut short
+- A word that Notepad corrects itself no longer makes the next fix look like a failed one, which paused auto-fix for a minute
 - Deleting a whole sentence no longer counts as undoing the fix in it, which paused auto-fix for a minute
 - `wether` is left as you typed it, since it is a word
 - A key typed at the very end of a fix could stay unseen until the next fix. It now always comes out at once

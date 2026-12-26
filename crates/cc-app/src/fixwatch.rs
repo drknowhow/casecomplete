@@ -44,9 +44,9 @@ impl FixWatch {
         self.word = None;
     }
 
-    /// How far behind the caret the fixed word starts, with `len` characters in the shadow.
-    pub fn reach(&self, len: usize) -> Option<usize> {
-        self.word.as_ref().map(|w| len.saturating_sub(w.start))
+    /// Where the fixed word stands in the shadow, in characters, as long as that is known.
+    pub fn word(&self) -> Option<Range<usize>> {
+        self.word.clone().filter(|_| self.known)
     }
 
     /// The shadow, `old` characters long, was replaced by the `new` ones read from the field.
@@ -109,11 +109,11 @@ mod tests {
     #[test]
     fn another_field_of_the_same_length_is_not_taken_for_this_one() {
         let mut w = fixed();
-        assert_eq!(w.reach(30), Some(28));
+        assert_eq!(w.word(), Some(2..9));
         w.leave();
         w.lose_sight();
         w.read_again(0, 5, true);
-        assert!(!w.typed_over(5) && w.reach(30).is_none());
+        assert!(!w.typed_over(5) && w.word().is_none());
     }
 
     #[test]
