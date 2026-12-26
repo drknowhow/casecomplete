@@ -39,6 +39,16 @@ impl FixWatch {
         self.known = false;
     }
 
+    /// The user went to another field, whose text may have the same length.
+    pub fn leave(&mut self) {
+        self.word = None;
+    }
+
+    /// How far behind the caret the fixed word starts, with `len` characters in the shadow.
+    pub fn reach(&self, len: usize) -> Option<usize> {
+        self.word.as_ref().map(|w| len.saturating_sub(w.start))
+    }
+
     /// The shadow, `old` characters long, was replaced by the `new` ones read from the field.
     pub fn read_again(&mut self, old: usize, new: usize, whole: bool) {
         self.word = match self.word.take() {
@@ -94,6 +104,16 @@ mod tests {
         part.lose_sight();
         part.read_again(0, 5, true);
         assert!(!part.typed_over(5), "counted from another place");
+    }
+
+    #[test]
+    fn another_field_of_the_same_length_is_not_taken_for_this_one() {
+        let mut w = fixed();
+        assert_eq!(w.reach(30), Some(28));
+        w.leave();
+        w.lose_sight();
+        w.read_again(0, 5, true);
+        assert!(!w.typed_over(5) && w.reach(30).is_none());
     }
 
     #[test]

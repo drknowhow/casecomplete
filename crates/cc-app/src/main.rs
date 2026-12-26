@@ -57,8 +57,10 @@ const UNDERLINE_FADE_MS: u32 = 1500;
 /// Electron apps can take a while to update what UIA sees.
 const FIX_CHECK_RETRIES: u8 = 2;
 const FIX_RECHECK_AFTER: Duration = Duration::from_millis(200);
-/// How long a captured key may be on its way before the user's keys are let through again.
-const CAPTURE_DEADLINE: Duration = Duration::from_secs(1);
+/// A capture whose last key has not arrived after this many turns of the main loop is given
+/// up: 2 s at rest. Turns and not time, because each takes a waiting event first. After a
+/// stall the key is still among those, and the next one would overtake it.
+const CAPTURE_TURNS: u32 = 100;
 /// How long a fix waits for the language model's view of the word, with the keys free. A fix
 /// that needs that view and gets no answer in time, or before the next key, is not typed.
 const MODEL_CHECK_TIMEOUT: Duration = Duration::from_millis(300);
@@ -236,8 +238,8 @@ struct App {
     /// The number of the last captured character that came in; capture ends only when it is
     /// the hook's last one too.
     captured_seen: u64,
-    /// Capture is given up by then, a second after the last captured key came in.
-    capture_deadline: Option<Instant>,
+    /// Turns waited for a captured key that has not come in (`CAPTURE_TURNS`).
+    capture_turns: u32,
     /// A click may have moved the caret: re-read the field once it has landed.
     resync_at: Option<Instant>,
     dont_touch: HashSet<String>,
@@ -481,6 +483,19 @@ impl App {
         }
     }
 
+    /// Another window came to the front, or another field took the focus: the suggestion on
+    /// show and the undo of the last fix belong to the one before.
+    fn leave_field(&mut self) {
+        self.hides = "window";
+        self.cancel_ghost();
+        self.hides = "other";
+        self.last_fix = None;
+        self.swallow.set_revert_until(0);
+        if let Some(w) = &mut self.fix_watch {
+            w.leave();
+        }
+    }
+
     /// Takes `field`, the text before the caret, as the shadow.
     fn take_text(&mut self, field: &str) {
         let old = self.shadow.text().chars().count();
@@ -531,17 +546,20 @@ impl App {
                 if !self.active() {
                     return false;
                 }
-                if fi.hwnd != self.last_hwnd {
+                if fi.hwnd != self.last_hwnd || fi.window != self.last_window {
                     log::info!("focus: {} editable={} password={}", fi.exe, fi.is_editable, fi.is_password);
                     self.last_exe = fi.exe.clone();
                     self.last_hwnd = fi.hwnd;
+                    self.last_window = fi.window;
+                    self.swallow.set_window(fi.window);
                     // A different window means the shadow buffer describes the wrong field.
+                    self.leave_field();
                     self.forget_text();
                 } else if fi.element != 0 && self.last_element != 0 && fi.element != self.last_element {
                     // Another input of the same window, such as the next field of a web form.
+                    self.leave_field();
                     self.forget_text();
                 }
-                self.last_window = fi.window;
                 if fi.element != 0 {
                     self.last_element = fi.element;
                 }
@@ -760,8 +778,8 @@ impl App {
         log::debug!("inject {} characters", text.chars().count());
         let result = match accept_mode() {
             Accept::Keys => cc_inject::type_text_keys(&text, self.key_gap(), &steady),
-            Accept::Unicode => cc_inject::type_text(&text).map(|()| true),
-            Accept::Paste => cc_inject::paste_text(&text).map(|()| true),
+            Accept::Unicode => cc_inject::type_text_slow(&text, Duration::ZERO, &steady),
+            Accept::Paste => cc_inject::paste_text(&text, &steady),
         };
         self.end_capture();
         if !matches!(result, Ok(true)) {
@@ -1134,7 +1152,7 @@ impl App {
         let mode = fix_inject_mode();
         if mode == "keys" && self.key_gap().is_zero() {
             // In one piece, so nothing can come between.
-            return if steady() { cc_inject::retype(del, typed).map(|()| None) } else { Ok(Some(0)) };
+            return Ok(if cc_inject::retype(del, typed, steady)? { None } else { Some(0) });
         }
         let gap = Duration::from_millis(fix_key_gap_ms());
         let deleted = cc_inject::backspace_slow(del, if mode == "fast" { Duration::ZERO } else { gap }, &steady)?;
@@ -1142,9 +1160,9 @@ impl App {
             return Ok(Some(deleted));
         }
         let done = match mode.as_str() {
-            "fast" => cc_inject::type_text(typed).map(|()| true),
-            "paste" => cc_inject::paste_text(typed).map(|()| true),
-            "slow" => cc_inject::type_text_slow(typed, gap).map(|()| true),
+            "fast" => cc_inject::type_text_slow(typed, Duration::ZERO, &steady),
+            "paste" => cc_inject::paste_text(typed, &steady),
+            "slow" => cc_inject::type_text_slow(typed, gap, &steady),
             _ => cc_inject::type_text_keys(typed, gap, &steady),
         }?;
         Ok((!done).then_some(deleted))
@@ -1165,24 +1183,22 @@ impl App {
     /// Captured keys are replayed on a later tick, once the hook thread has delivered them.
     /// Capture stays on until then, so a key typed meanwhile cannot overtake them.
     fn end_capture(&mut self) {
-        let now = Instant::now();
-        self.replay_at = Some(now + Duration::from_millis(30));
-        self.capture_deadline.get_or_insert(now + CAPTURE_DEADLINE);
+        self.replay_at = Some(Instant::now() + Duration::from_millis(30));
     }
 
     /// Ends the capture once every captured key has arrived and been replayed. Runs right
     /// after `flush_replay`.
     fn release_capture(&mut self) {
-        let now = Instant::now();
         if !self.swallow.end_capture(self.captured_seen) {
-            if self.capture_deadline.is_some_and(|t| now < t) {
-                self.replay_at = Some(now + Duration::from_millis(5));
+            self.capture_turns += 1;
+            if self.capture_turns < CAPTURE_TURNS {
+                self.replay_at = Some(Instant::now() + Duration::from_millis(5));
                 return;
             }
             log::warn!("capture given up with captured keys still missing");
             self.captured_seen = self.swallow.give_up_capture();
         }
-        self.capture_deadline = None;
+        self.capture_turns = 0;
     }
 
     /// A fix was undone. Twice in quick succession in one window means the shadow buffer and
@@ -1206,6 +1222,13 @@ impl App {
             return;
         }
         self.text_hwnd = self.last_hwnd;
+        let len = self.shadow.text().chars().count();
+        let reach = self.fix_watch.as_ref().filter(|w| w.event_id == check.event_id).and_then(|w| w.reach(len));
+        if reach.is_none_or(|n| n > fixgate::TAIL) {
+            // Typed on, or gone: what is compared below no longer holds the fix.
+            self.trace.say("checked", &self.last_exe, 0, "out of reach");
+            return;
+        }
         let field = fixgate::field_text(&field);
         if fixgate::same_tail(&field, self.shadow.text()) {
             self.trace.say("checked", &self.last_exe, 0, "ok");
@@ -1355,11 +1378,8 @@ impl App {
             // undone with Backspace.
             self.captured_seen = self.captured_seen.max(number);
             self.replay.push(c);
-            let now = Instant::now();
-            self.replay_at.get_or_insert(now);
-            if let Some(deadline) = &mut self.capture_deadline {
-                *deadline = now + CAPTURE_DEADLINE;
-            }
+            self.replay_at.get_or_insert(Instant::now());
+            self.capture_turns = 0;
             self.last_fix = None;
             return;
         }
@@ -1783,10 +1803,8 @@ impl App {
             self.outcome(fix.event_id, Outcome::Kept);
         }
         // Another window can come to the front without any key or click.
-        if self.ghost_visible && cc_context::foreground() != self.last_window {
-            self.hides = "window";
-            self.cancel_ghost();
-            self.hides = "other";
+        if (self.ghost_visible || self.last_fix.is_some()) && cc_context::foreground() != self.last_window {
+            self.leave_field();
         }
         if due(self.last_status, STATUS_EVERY) {
             self.refresh_status(false);
@@ -2076,7 +2094,7 @@ fn start() -> anyhow::Result<()> {
         replay: String::new(),
         replay_at: None,
         captured_seen: 0,
-        capture_deadline: None,
+        capture_turns: 0,
         resync_at: None,
         dont_touch: HashSet::new(),
         reverts: HashMap::new(),

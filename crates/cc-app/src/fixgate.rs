@@ -11,7 +11,7 @@ const UNDO_WINDOW: Duration = Duration::from_secs(15);
 const UNDO_LIMIT: usize = 2;
 pub const PAUSE: Duration = Duration::from_secs(60);
 /// Characters compared by [`same_tail`].
-const TAIL: usize = 32;
+pub const TAIL: usize = 32;
 /// Characters the field may lag behind the shadow and still count as [`Tail::Behind`].
 const LAG: usize = 8;
 

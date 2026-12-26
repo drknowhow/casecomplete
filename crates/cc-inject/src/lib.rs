@@ -46,13 +46,10 @@ pub fn press(vk: u16, ctrl: bool, shift: bool, alt: bool) -> anyhow::Result<()> 
     send(&press_inputs(vk, ctrl, shift, alt))
 }
 
-/// `type_text` one key at a time with `gap` between keys, for apps that reorder bursts.
-pub fn type_text_slow(text: &str, gap: std::time::Duration) -> anyhow::Result<()> {
-    for pair in unicode_inputs(text).chunks(2) {
-        send(pair)?;
-        std::thread::sleep(gap);
-    }
-    Ok(())
+/// `type_text` with `gap` between keys, for apps that reorder bursts. `gap` and `go_on` are
+/// those of [`type_text_keys`].
+pub fn type_text_slow(text: &str, gap: std::time::Duration, go_on: impl Fn() -> bool) -> anyhow::Result<bool> {
+    send_while(unicode_inputs(text).chunks(2).map(<[INPUT]>::to_vec).collect(), gap, go_on)
 }
 
 /// `backspace` one key at a time with `gap` between keys, for as long as `go_on` says so
@@ -74,7 +71,21 @@ pub fn backspace_slow(n: usize, gap: std::time::Duration, go_on: impl Fn() -> bo
 /// everything in one burst. Goes on only while `go_on` says so: asked once before a burst,
 /// else before each character. False when it was stopped.
 pub fn type_text_keys(text: &str, gap: std::time::Duration, go_on: impl Fn() -> bool) -> anyhow::Result<bool> {
-    let mut keys = text_inputs(text);
+    send_while(text_inputs(text), gap, go_on)
+}
+
+/// Deletes `n` characters before the caret and types `text`, as real key presses in one piece:
+/// neither a key nor a click of the user can come in between. `go_on` is asked right before.
+/// False when it said no.
+pub fn retype(n: usize, text: &str, go_on: impl Fn() -> bool) -> anyhow::Result<bool> {
+    let mut keys = vec![backspace_inputs(n)];
+    keys.extend(text_inputs(text));
+    send_while(keys, std::time::Duration::ZERO, go_on)
+}
+
+/// Sends `keys` one after the other with `gap` between them, or all in one piece when it is
+/// zero. The records are ready by then, so nothing slow comes between `go_on` and its key.
+fn send_while(mut keys: Vec<Vec<INPUT>>, gap: std::time::Duration, go_on: impl Fn() -> bool) -> Result<bool> {
     if gap.is_zero() {
         keys = vec![keys.concat()];
     }
@@ -86,14 +97,6 @@ pub fn type_text_keys(text: &str, gap: std::time::Duration, go_on: impl Fn() -> 
         std::thread::sleep(gap);
     }
     Ok(true)
-}
-
-/// Deletes `n` characters before the caret and types `text`, as real key presses in one piece:
-/// neither a key nor a click of the user can come in between.
-pub fn retype(n: usize, text: &str) -> anyhow::Result<()> {
-    let mut records = backspace_inputs(n);
-    records.extend(text_inputs(text).concat());
-    send_as_text(records)
 }
 
 /// The records of `text` as real key presses, one character each.
@@ -149,18 +152,29 @@ fn send_as_text(records: Vec<INPUT>) -> Result<()> {
     if records.is_empty() || held.is_empty() || key_held(VK_MENU) {
         return send_batch(&records);
     }
-    send_batch(&around_ctrl(records, &held))
+    let sent = send_batch(&around_ctrl(records, &held));
+    if sent.is_err() {
+        // Part of it may have gone in, without the end that puts Ctrl back down.
+        let _ = send_batch(&ctrl_back(&held));
+    }
+    sent
 }
 
 /// Pure record builder for `send_as_text`.
 pub(crate) fn around_ctrl(records: Vec<INPUT>, held: &[VIRTUAL_KEY]) -> Vec<INPUT> {
     let mut out: Vec<INPUT> = held.iter().map(|ctrl| vk_event(ctrl.0, true, *ctrl == VK_RCONTROL)).collect();
     out.extend(records);
-    out.extend(held.iter().map(|ctrl| {
-        let extended = if *ctrl == VK_RCONTROL { KEYEVENTF_EXTENDEDKEY.0 } else { 0 };
-        tagged_input(ctrl.0, 0, extended, CTRL_BACK_TAG)
-    }));
+    out.extend(ctrl_back(held));
     out
+}
+
+fn ctrl_back(held: &[VIRTUAL_KEY]) -> Vec<INPUT> {
+    held.iter()
+        .map(|ctrl| {
+            let extended = if *ctrl == VK_RCONTROL { KEYEVENTF_EXTENDEDKEY.0 } else { 0 };
+            tagged_input(ctrl.0, 0, extended, CTRL_BACK_TAG)
+        })
+        .collect()
 }
 
 /// Records for one character: modifiers down, key down/up, modifiers up; or a unicode pair.
@@ -206,19 +220,23 @@ pub(crate) fn char_inputs(ch: char, scan: impl Fn(u16) -> i16, live: Live) -> Ve
 /// Inserts `text` by placing it on the clipboard and sending Ctrl+V, then restores the
 /// previous clipboard text. Slower than `type_text` but immune to apps that garble long
 /// bursts of KEYEVENTF_UNICODE input. Only plain text can be put back, so with anything else
-/// on the clipboard (a picture, files, formatted text) `text` is typed instead.
-pub fn paste_text(text: &str) -> anyhow::Result<()> {
+/// on the clipboard (a picture, files, formatted text) `text` is typed instead. `go_on` is
+/// asked right before the keys. False when it said no.
+pub fn paste_text(text: &str, go_on: impl Fn() -> bool) -> anyhow::Result<bool> {
     if !clipboard::formats()?.iter().all(|f| clipboard::PLAIN.contains(f)) {
-        return type_text_keys(text, std::time::Duration::ZERO, || true).map(|_| ());
+        return type_text_keys(text, std::time::Duration::ZERO, go_on);
     }
     let previous = clipboard::get_text();
     clipboard::set_text(text)?;
-    press(VK_V.0, true, false, false)?;
-    std::thread::sleep(std::time::Duration::from_millis(150));
+    let go = go_on();
+    if go {
+        press(VK_V.0, true, false, false)?;
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
     if let Some(prev) = previous {
         let _ = clipboard::set_text(&prev);
     }
-    Ok(())
+    Ok(go)
 }
 
 mod clipboard {
@@ -591,6 +609,21 @@ mod tests {
         assert_eq!(f[3].1, 0xDE00);
         assert!(!is_up(f[0].2) && is_up(f[1].2));
         assert!(!is_up(f[2].2) && is_up(f[3].2));
+    }
+
+    #[test]
+    fn the_caller_is_asked_before_every_key_or_once_before_a_burst() {
+        // Without records nothing reaches the desktop the test runs on.
+        let asked = std::cell::Cell::new(0);
+        let twice = || {
+            asked.set(asked.get() + 1);
+            asked.get() <= 2
+        };
+        let keys = || vec![Vec::new(); 5];
+        assert!(!send_while(keys(), std::time::Duration::from_millis(1), twice).unwrap());
+        assert_eq!(asked.replace(0), 3, "stopped before the third key");
+        assert!(send_while(keys(), std::time::Duration::ZERO, twice).unwrap());
+        assert_eq!(asked.get(), 1);
     }
 
     #[test]
