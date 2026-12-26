@@ -1,11 +1,12 @@
 //! Text injection via SendInput. Called from a worker thread, never the hook thread.
 //!
 //! Contract:
-//! - `type_text`: KEYEVENTF_UNICODE key down/up pairs, batched in one SendInput call per
-//!   ~32 chars. '\n' is sent as VK_RETURN. Surrogate pairs sent as two UNICODE events.
-//! - `backspace(n)`: n VK_BACK presses in one SendInput batch.
+//! - `type_text`: KEYEVENTF_UNICODE key down/up pairs in one SendInput call. '\n' is sent as
+//!   VK_RETURN. Surrogate pairs sent as two UNICODE events.
+//! - `backspace(n)`: n VK_BACK presses in one SendInput call.
 //! - `press(vk, ctrl, shift, alt)`: a single chord.
 //! - `select_back(n)`: n x Shift+Left (used by the select-and-retype strategy).
+//! - Text and Backspaces are what they are also while Ctrl is held: see `send_as_text`.
 //! - All injected events are tagged with `dwExtraInfo = INJECT_TAG` so cc-hook can
 //!   recognise them (in addition to LLKHF_INJECTED).
 
@@ -22,16 +23,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 pub const INJECT_TAG: usize = 0x4343_4F4D; // "CCOM"
+/// Tag of a held Ctrl put back down after [`send_as_text`]. cc-hook stops it if the user has
+/// let go of the key meanwhile.
+pub const CTRL_BACK_TAG: usize = 0x4343_4F42; // "CCOB"
 
-/// Maximum number of INPUT records passed to one SendInput call.
+/// Maximum number of INPUT records passed to one SendInput call by `send`.
 const MAX_BATCH: usize = 64;
 
 pub fn type_text(text: &str) -> anyhow::Result<()> {
-    send(&unicode_inputs(text))
+    send_as_text(unicode_inputs(text))
 }
 
 pub fn backspace(n: usize) -> anyhow::Result<()> {
-    send(&backspace_inputs(n))
+    send_as_text(backspace_inputs(n))
 }
 
 pub fn select_back(n: usize) -> anyhow::Result<()> {
@@ -51,37 +55,52 @@ pub fn type_text_slow(text: &str, gap: std::time::Duration) -> anyhow::Result<()
     Ok(())
 }
 
-/// `backspace` one key at a time with `gap` between keys.
-pub fn backspace_slow(n: usize, gap: std::time::Duration) -> anyhow::Result<()> {
-    for pair in backspace_inputs(n).chunks(2) {
-        send(pair)?;
+/// `backspace` one key at a time with `gap` between keys, for as long as `go_on` says so
+/// before each. Returns how many went in.
+pub fn backspace_slow(n: usize, gap: std::time::Duration, go_on: impl Fn() -> bool) -> anyhow::Result<usize> {
+    for done in 0..n {
+        if !go_on() {
+            return Ok(done);
+        }
+        backspace(1)?;
         std::thread::sleep(gap);
     }
-    Ok(())
+    Ok(n)
 }
 
 /// Types `text` as real key presses (virtual key + scan code under the foreground window's
 /// keyboard layout), falling back to a unicode packet for characters the layout cannot
 /// produce. Indistinguishable from physical typing for the target app. `gap` of zero sends
-/// everything in one burst.
-pub fn type_text_keys(text: &str, gap: std::time::Duration) -> anyhow::Result<()> {
-    let layout = foreground_layout();
-    let live = live_state();
-    let mut batch: Vec<INPUT> = Vec::new();
-    for ch in text.chars() {
-        // SAFETY: VkKeyScanExW has no preconditions.
-        let records = char_inputs(ch, |unit| unsafe { VkKeyScanExW(unit, layout) }, live);
-        if gap.is_zero() {
-            batch.extend(records);
-        } else {
-            send(&records)?;
-            std::thread::sleep(gap);
+/// everything in one burst. Goes on only while `go_on` says so: asked once before a burst,
+/// else before each character. False when it was stopped.
+pub fn type_text_keys(text: &str, gap: std::time::Duration, go_on: impl Fn() -> bool) -> anyhow::Result<bool> {
+    let mut keys = text_inputs(text);
+    if gap.is_zero() {
+        keys = vec![keys.concat()];
+    }
+    for records in keys {
+        if !go_on() {
+            return Ok(false);
         }
+        send_as_text(records)?;
+        std::thread::sleep(gap);
     }
-    if !batch.is_empty() {
-        send(&batch)?;
-    }
-    Ok(())
+    Ok(true)
+}
+
+/// Deletes `n` characters before the caret and types `text`, as real key presses in one piece:
+/// neither a key nor a click of the user can come in between.
+pub fn retype(n: usize, text: &str) -> anyhow::Result<()> {
+    let mut records = backspace_inputs(n);
+    records.extend(text_inputs(text).concat());
+    send_as_text(records)
+}
+
+/// The records of `text` as real key presses, one character each.
+fn text_inputs(text: &str) -> Vec<Vec<INPUT>> {
+    let (layout, live) = (foreground_layout(), live_state());
+    // SAFETY: VkKeyScanExW has no preconditions.
+    text.chars().map(|ch| char_inputs(ch, |unit| unsafe { VkKeyScanExW(unit, layout) }, live)).collect()
 }
 
 fn foreground_layout() -> HKL {
@@ -97,14 +116,14 @@ fn foreground_layout() -> HKL {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Live {
     caps_lock: bool,
-    /// Shift, Ctrl, Alt or Win is physically held.
+    /// Shift, Alt or Win is held. A Ctrl held alone is let go of ([`send_as_text`]).
     modifier_held: bool,
 }
 
 fn live_state() -> Live {
     // SAFETY: GetKeyState has no preconditions.
     let caps_lock = unsafe { GetKeyState(i32::from(VK_CAPITAL.0)) } & 1 != 0;
-    Live { caps_lock, modifier_held: key_held(VK_SHIFT) || shortcut_modifier_held() }
+    Live { caps_lock, modifier_held: key_held(VK_SHIFT) || alt_or_win_held() }
 }
 
 fn key_held(vk: VIRTUAL_KEY) -> bool {
@@ -112,19 +131,36 @@ fn key_held(vk: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(i32::from(vk.0)) < 0 }
 }
 
-/// Ctrl, Alt or Win is physically held, so an injected Backspace would delete a whole word
-/// and an injected letter would fire a shortcut.
+/// Ctrl, Alt or Win is held: a shortcut is on its way.
 pub fn shortcut_modifier_held() -> bool {
-    [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(key_held)
+    key_held(VK_CONTROL) || alt_or_win_held()
 }
 
-/// Lets go of Ctrl if it is held, so that what is typed next is text and not shortcuts. The
-/// user's own release later does nothing more.
-pub fn release_ctrl() -> anyhow::Result<()> {
-    if !key_held(VK_CONTROL) {
-        return Ok(());
+/// Alt or Win is held, so an injected key would fire a shortcut.
+pub fn alt_or_win_held() -> bool {
+    [VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(key_held)
+}
+
+/// Sends `records` so that a held Ctrl does not turn them into shortcuts: it is let go of for
+/// them and put back down after them. All in one call, which no key of the user can split.
+fn send_as_text(records: Vec<INPUT>) -> Result<()> {
+    let held: Vec<VIRTUAL_KEY> = [VK_LCONTROL, VK_RCONTROL].into_iter().filter(|ctrl| key_held(*ctrl)).collect();
+    // With Alt down too it is AltGr, and Alt alone would make the text a menu shortcut.
+    if records.is_empty() || held.is_empty() || key_held(VK_MENU) {
+        return send_batch(&records);
     }
-    send(&[vk_event(VK_LCONTROL.0, true, false), vk_event(VK_RCONTROL.0, true, true)])
+    send_batch(&around_ctrl(records, &held))
+}
+
+/// Pure record builder for `send_as_text`.
+pub(crate) fn around_ctrl(records: Vec<INPUT>, held: &[VIRTUAL_KEY]) -> Vec<INPUT> {
+    let mut out: Vec<INPUT> = held.iter().map(|ctrl| vk_event(ctrl.0, true, *ctrl == VK_RCONTROL)).collect();
+    out.extend(records);
+    out.extend(held.iter().map(|ctrl| {
+        let extended = if *ctrl == VK_RCONTROL { KEYEVENTF_EXTENDEDKEY.0 } else { 0 };
+        tagged_input(ctrl.0, 0, extended, CTRL_BACK_TAG)
+    }));
+    out
 }
 
 /// Records for one character: modifiers down, key down/up, modifiers up; or a unicode pair.
@@ -173,7 +209,7 @@ pub(crate) fn char_inputs(ch: char, scan: impl Fn(u16) -> i16, live: Live) -> Ve
 /// on the clipboard (a picture, files, formatted text) `text` is typed instead.
 pub fn paste_text(text: &str) -> anyhow::Result<()> {
     if !clipboard::formats()?.iter().all(|f| clipboard::PLAIN.contains(f)) {
-        return type_text_keys(text, std::time::Duration::ZERO);
+        return type_text_keys(text, std::time::Duration::ZERO, || true).map(|_| ());
     }
     let previous = clipboard::get_text();
     clipboard::set_text(text)?;
@@ -273,23 +309,32 @@ mod clipboard {
 /// held across chunks because the down and up records are simply placed in the first
 /// and last chunk.
 fn send(inputs: &[INPUT]) -> Result<()> {
-    for chunk in inputs.chunks(MAX_BATCH) {
-        // SAFETY: the slice is valid for `chunk.len()` INPUT records and the size matches
-        // the INPUT type.
-        let sent = unsafe { SendInput(chunk, std::mem::size_of::<INPUT>() as i32) };
-        if sent as usize != chunk.len() {
-            bail!(
-                "SendInput injected {} of {} records (os error: {})",
-                sent,
-                chunk.len(),
-                std::io::Error::last_os_error()
-            );
-        }
+    inputs.chunks(MAX_BATCH).try_for_each(send_batch)
+}
+
+fn send_batch(batch: &[INPUT]) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: the slice is valid for `batch.len()` INPUT records and the size matches the
+    // INPUT type.
+    let sent = unsafe { SendInput(batch, std::mem::size_of::<INPUT>() as i32) };
+    if sent as usize != batch.len() {
+        bail!(
+            "SendInput injected {} of {} records (os error: {})",
+            sent,
+            batch.len(),
+            std::io::Error::last_os_error()
+        );
     }
     Ok(())
 }
 
 fn key_input(vk: u16, scan: u16, flags: u32) -> INPUT {
+    tagged_input(vk, scan, flags, INJECT_TAG)
+}
+
+fn tagged_input(vk: u16, scan: u16, flags: u32, tag: usize) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -298,7 +343,7 @@ fn key_input(vk: u16, scan: u16, flags: u32) -> INPUT {
                 wScan: scan,
                 dwFlags: KEYBD_EVENT_FLAGS(flags),
                 time: 0,
-                dwExtraInfo: INJECT_TAG,
+                dwExtraInfo: tag,
             },
         },
     }
@@ -467,6 +512,39 @@ mod tests {
         for ch in ['a', 'A', '1'] {
             let f: Vec<_> = char_inputs(ch, scan_qwerty, held).iter().map(fields).collect();
             assert!(f.iter().all(|x| is_unicode(x.2) && x.1 == ch as u16), "{ch}");
+        }
+    }
+
+    #[test]
+    fn a_held_ctrl_is_let_go_of_and_put_back_around_the_text() {
+        let f: Vec<_> = around_ctrl(backspace_inputs(1), &[VK_LCONTROL, VK_RCONTROL]).iter().map(fields).collect();
+        let seq: Vec<_> = f.iter().map(|x| (x.0, is_up(x.2), x.3)).collect();
+        let (left, right) = (VK_LCONTROL.0, VK_RCONTROL.0);
+        assert_eq!(
+            seq,
+            [
+                (left, true, INJECT_TAG),
+                (right, true, INJECT_TAG),
+                (VK_BACK.0, false, INJECT_TAG),
+                (VK_BACK.0, true, INJECT_TAG),
+                (left, false, CTRL_BACK_TAG),
+                (right, false, CTRL_BACK_TAG),
+            ]
+        );
+        assert!(f.iter().all(|x| (x.0 == right) == (x.2 & KEYEVENTF_EXTENDEDKEY.0 != 0)));
+    }
+
+    #[test]
+    fn slow_backspaces_stop_when_told_to() {
+        let gap = std::time::Duration::ZERO;
+        assert_eq!(backspace_slow(5, gap, || false).unwrap(), 0);
+        assert_eq!(backspace_slow(0, gap, || true).unwrap(), 0);
+    }
+
+    #[test]
+    fn typing_stops_when_told_to() {
+        for gap in [0, 1].map(std::time::Duration::from_millis) {
+            assert!(!type_text_keys("text", gap, || false).unwrap());
         }
     }
 

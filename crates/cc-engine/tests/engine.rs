@@ -25,6 +25,9 @@ fn main() {
         ("a_question_to_a_silent_server_gets_an_error_in_time", question_deadline),
         ("a_server_that_never_starts_is_tried_with_longer_pauses", never_starts),
         ("a_model_that_does_not_start_leaves_the_old_one_answering", change_fails),
+        ("the_last_model_that_worked_comes_back_after_two_quick_changes", two_changes_fail),
+        ("choosing_the_running_model_calls_off_a_download", back_to_the_running_one),
+        ("a_server_whose_replies_hold_nothing_is_started_again", empty_replies),
         ("a_failed_download_leaves_the_old_model_answering", download_fails),
         ("a_download_does_not_stop_the_old_model", download_in_background),
         ("a_server_that_ends_during_a_download_comes_back_and_the_download_goes_on", ends_during_download),
@@ -44,7 +47,8 @@ fn main() {
 // ---- the stand-in ----
 
 /// Faults, as words in the model file: `refuse` (never start), `log=N` (N bytes to stderr per
-/// request), `end=N` and `silent=N` (after N requests, only in the first run).
+/// request), `late=N` (N ms until it answers), `end=N`, `silent=N` and `empty=N` (after N
+/// requests, only in the first run).
 fn stand_in(model: &Path, port: u16) {
     let faults = std::fs::read_to_string(model).expect("model file");
     let value = |key: &str| faults.split_whitespace().find_map(|f| f.strip_prefix(key)?.strip_prefix('=')?.parse::<usize>().ok());
@@ -55,6 +59,7 @@ fn stand_in(model: &Path, port: u16) {
     let ran = model.with_extension("ran");
     let first = !ran.exists();
     std::fs::write(&ran, "").expect("mark the run");
+    std::thread::sleep(Duration::from_millis(value("late").unwrap_or(0) as u64));
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind");
     let mut asked = 0;
     for stream in listener.incoming() {
@@ -73,6 +78,10 @@ fn stand_in(model: &Path, port: u16) {
         }
         if first && value("silent").is_some_and(|n| asked > n) {
             std::thread::sleep(Duration::from_secs(600));
+        }
+        if first && value("empty").is_some_and(|n| asked > n) {
+            reply(&mut stream, "{}");
+            continue;
         }
         let name = model.file_stem().unwrap_or_default().to_string_lossy();
         reply(&mut stream, &format!(r#"{{"completion_probabilities":[{{"top_logprobs":[{{"token":"{name}","logprob":-0.1}}]}}]}}"#));
@@ -276,6 +285,45 @@ fn change_fails() {
     ready(&statuses, "good");
     wait_for(&statuses, "not changed", |s| matches!(s, Status::NotChanged { model, .. } if model == "broken"));
     assert_eq!(ask(&engine).as_deref(), Ok("good"));
+}
+
+fn two_changes_fail() {
+    let models = Models::new("two").with("good", "").with("late", "late=5000").with("broken", "refuse");
+    let (engine, statuses) = models.engine();
+    engine.load("good");
+    ready(&statuses, "good");
+    engine.load("late");
+    wait_for(&statuses, "start of the late one", |s| *s == Status::Starting { model: "late".into() });
+    engine.load("broken");
+    wait_for(&statuses, "start of the broken one", |s| *s == Status::Starting { model: "broken".into() });
+    ready(&statuses, "good");
+    wait_for(&statuses, "not changed", |s| matches!(s, Status::NotChanged { model, .. } if model == "broken"));
+    assert_eq!(ask(&engine).as_deref(), Ok("good"));
+}
+
+fn back_to_the_running_one() {
+    let models = Models::new("back").with("good", "").with("slow", "");
+    let (engine, statuses) = models.engine();
+    engine.load("good");
+    ready(&statuses, "good");
+    engine.load("slow");
+    engine.load("good");
+    ready(&statuses, "good");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(statuses.try_iter().next(), None, "the download went on");
+    assert_eq!(ask(&engine).as_deref(), Ok("good"));
+}
+
+fn empty_replies() {
+    let models = Models::new("empty").with("hollow", "empty=1");
+    let (engine, statuses) = models.engine();
+    engine.load("hollow");
+    ready(&statuses, "hollow");
+    assert_eq!(ask(&engine).as_deref(), Ok("hollow"));
+    assert!(ask(&engine).is_err());
+    wait_for(&statuses, "down", |s| matches!(s, Status::Down { retry: Some(_), .. }));
+    ready(&statuses, "hollow");
+    assert_eq!(ask(&engine).as_deref(), Ok("hollow"));
 }
 
 fn download_fails() {

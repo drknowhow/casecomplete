@@ -18,7 +18,10 @@ pub fn open(path: &Path) -> std::io::Result<File> {
     if keep {
         return OpenOptions::new().append(true).open(path);
     }
-    let _ = std::fs::remove_file(path);
+    // Removed rather than emptied: a copy of 0.1.4 that still runs keeps writing to the old one.
+    if std::fs::remove_file(path).is_err() && path.exists() {
+        File::create(path)?;
+    }
     let mut log = OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(log, "{MARK}")?;
     Ok(log)
@@ -31,12 +34,16 @@ pub fn kind(value: &impl std::fmt::Debug) -> String {
 }
 
 /// A panic message without the text it quotes: slicing in the middle of a character quotes
-/// the whole string.
+/// the whole string, and `unwrap` shows the error it met.
 pub fn panic_text(message: &str) -> &str {
-    if message.starts_with("called `") {
-        return message;
-    }
-    let end = ["; it is inside", " of `", " when slicing", "`"].iter().filter_map(|cut| message.find(cut)).min();
+    let cuts: &[&str] = if message.starts_with("index out of bounds: ") {
+        &[]
+    } else if message.starts_with("called `") {
+        &[": "]
+    } else {
+        &["; it is inside", " of `", " when slicing", "`", ": "]
+    };
+    let end = cuts.iter().filter_map(|cut| message.find(cut)).min();
     &message[..end.unwrap_or(message.len())]
 }
 
@@ -60,20 +67,39 @@ mod tests {
         assert_eq!(log.lines().collect::<Vec<_>>(), [MARK, "first run", "second run"]);
     }
 
+    /// Another program holds the file open without letting it be deleted.
+    #[test]
+    fn an_old_log_that_cannot_be_removed_is_emptied() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ_WRITE: u32 = 3;
+        let path = std::env::temp_dir().join(format!("cc-log-held-{}.log", std::process::id()));
+        std::fs::write(&path, "fix \"hunter2\" -> \"hunter\"\n").unwrap();
+        let held = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ_WRITE).open(&path).unwrap();
+        writeln!(open(&path).unwrap(), "first run").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{MARK}\nfirst run\n"));
+        drop(held);
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn panic_messages_do_not_quote_what_was_typed() {
         let typed = "caf\u{e9} hunter2".to_string();
-        let (a, b) = (typed.clone(), typed.clone());
+        let (a, b, c, d) = (typed.clone(), typed.clone(), typed.clone(), typed.clone());
         for message in [
             message_of(move || drop(typed[..4].to_string())),
             message_of(move || drop(a[..99].to_string())),
             message_of(move || drop(b[std::hint::black_box(3)..std::hint::black_box(1)].to_string())),
+            message_of(move || Err::<(), _>(c).unwrap()),
+            message_of(move || Err::<(), _>(d).expect("the answer")),
         ] {
             assert!(message.contains("hunter2"), "this Rust quotes no text any more: {message}");
             let kept = panic_text(&message);
             assert!(!kept.contains("hunter2") && !kept.contains('\u{e9}') && !kept.is_empty(), "{kept}");
         }
-        assert_eq!(panic_text("called `Option::unwrap()` on a `None` value"), "called `Option::unwrap()` on a `None` value");
+        for whole in ["called `Option::unwrap()` on a `None` value", "index out of bounds: the len is 3 but the index is 5"] {
+            assert_eq!(panic_text(whole), whole);
+        }
+        assert_eq!(panic_text("called `Result::unwrap()` on an `Err` value: \"x\""), "called `Result::unwrap()` on an `Err` value");
     }
 
     #[test]

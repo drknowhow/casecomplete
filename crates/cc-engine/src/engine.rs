@@ -190,7 +190,7 @@ struct Keeper {
     current: Option<Model>,
     server: Option<Server>,
     retry_at: Option<Instant>,
-    /// The model that answered before `current`, until that has started once.
+    /// The last model that answered, until `current` has started once.
     before: Option<Model>,
     /// The model that did not start, and why, while the one before it is brought back.
     refused: Option<(String, String)>,
@@ -261,17 +261,15 @@ impl Keeper {
                 let Some(client) = self.server.as_ref().map(|s| s.complete.clone()) else { return };
                 let (emit, open) = (self.emit.clone(), self.asked());
                 tokio::spawn(async move {
-                    let (tokens, first) = (emit.clone(), open.clone());
-                    let withdrawn = cancel.clone();
+                    let tokens = emit.clone();
+                    // Only a token counts as an answer. A completion may rightly have none; then
+                    // the test after `stalled` tells.
                     let result = client
                         .complete_with_probs(&prompt, n_predict, cancel, move |text, logprob| {
-                            answered(&first);
+                            answered(&open);
                             tokens(Event::Token { gen, text: text.to_string(), logprob });
                         })
                         .await;
-                    if result.is_ok() && !withdrawn.is_cancelled() {
-                        answered(&open);
-                    }
                     emit(Event::Done { gen, result });
                 });
             }
@@ -304,8 +302,10 @@ impl Keeper {
     fn on_fetched(&mut self, name: String, assets: Result<Assets>) {
         match assets {
             Ok(assets) => {
-                let old = self.current.replace(Model { name, assets, worked: false });
-                self.before = old.filter(|old| old.worked && Some(&old.name) != self.current.as_ref().map(|c| &c.name));
+                // A model that never answered is no better to go back to than the one before it.
+                let old = self.current.take().filter(|old| old.worked).or(self.before.take());
+                self.before = old.filter(|old| old.name != name);
+                self.current = Some(Model { name, assets, worked: false });
                 self.server = None;
                 self.refused = None;
                 self.failures = 0;
@@ -370,7 +370,7 @@ impl Keeper {
             let client = CompletionClient::unpooled(&server.sidecar.base_url(), self.limits.probe);
             let wait = self.limits.probe;
             self.work = Some(Box::pin(async move {
-                Work::Probed(matches!(tokio::time::timeout(wait, client.next_tokens("The", 1)).await, Ok(Ok(_))))
+                Work::Probed(tokio::time::timeout(wait, client.works()).await.unwrap_or(false))
             }));
         }
     }

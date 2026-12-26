@@ -217,7 +217,6 @@ unforseen -> unforeseen
 usefull -> useful
 vaccuum -> vacuum
 vegeterian -> vegetarian
-wether -> whether
 whereever -> wherever
 writting -> writing
 writen -> written

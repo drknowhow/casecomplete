@@ -77,6 +77,8 @@ pub struct Rect { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
 #[derive(Debug, Clone)]
 pub struct FocusInfo {
     pub hwnd: isize,
+    /// The window in front ([`foreground`]) when the focus was read; `hwnd` is it or in it.
+    pub window: isize,
     /// The focused element's UIA RuntimeId folded into one number, 0 when unknown. It tells
     /// apart the inputs of one window, which share its handle (every field of a web page).
     pub element: u64,
@@ -182,6 +184,12 @@ pub fn window_title() -> String {
     }
 }
 
+/// The foreground window, 0 when there is none. Quick: asks nothing of that window.
+pub fn foreground() -> isize {
+    // SAFETY: GetForegroundWindow has no preconditions.
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
 pub fn focus_info() -> Option<FocusInfo> {
     unsafe {
         let fg = GetForegroundWindow();
@@ -226,7 +234,8 @@ pub fn focus_info() -> Option<FocusInfo> {
                 if let Some(e) = real_exe {
                     exe = e;
                 }
-                FocusInfo { hwnd: hwnd.0 as isize, element, exe, is_password, is_editable, control_type: Some(ct) }
+                let window = fg.0 as isize;
+                FocusInfo { hwnd: hwnd.0 as isize, window, element, exe, is_password, is_editable, control_type: Some(ct) }
             }
             None => {
                 let focus = gui_thread_info(tid)
@@ -235,6 +244,7 @@ pub fn focus_info() -> Option<FocusInfo> {
                     .unwrap_or(fg);
                 FocusInfo {
                     hwnd: focus.0 as isize,
+                    window: fg.0 as isize,
                     element: 0,
                     exe,
                     is_password: win32_is_password(focus),
@@ -470,13 +480,13 @@ unsafe fn rect_at_caret(caret: &IUIAutomationTextRange) -> Option<Rect> {
             match backwards {
                 Some(false) if is_real_char(&text) => {
                     if let Some(r) = rects.iter().find(|r| r.h > 0) {
-                        log::trace!("caret_rect: left edge of next char {text:?} {r:?}");
+                        log::trace!("caret_rect: left edge of next char {r:?}");
                         return Some(Rect { w: 1, ..*r });
                     }
                 }
                 Some(true) if is_real_char(&text) => {
                     if let Some(r) = rects.iter().rev().find(|r| r.h > 0) {
-                        log::trace!("caret_rect: right edge of expanded char {text:?} {r:?}");
+                        log::trace!("caret_rect: right edge of expanded char {r:?}");
                         return Some(Rect { x: r.x + r.w, w: 1, ..*r });
                     }
                 }
@@ -496,7 +506,7 @@ unsafe fn rect_at_caret(caret: &IUIAutomationTextRange) -> Option<Rect> {
         let text = ok("GetText", prev.GetText(4)).map(|b| b.to_string()).unwrap_or_default();
         if is_real_char(&text) {
             if let Some(r) = bounding_rects(&prev).unwrap_or_default().iter().rev().find(|r| r.h > 0) {
-                log::trace!("caret_rect: right edge of previous char {text:?} {r:?}");
+                log::trace!("caret_rect: right edge of previous char {r:?}");
                 return Some(Rect { x: r.x + r.w, w: 1, ..*r });
             }
         }

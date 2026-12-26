@@ -15,10 +15,12 @@ use std::collections::{HashMap, HashSet};
 
 mod autostart;
 mod fixgate;
+mod fixwatch;
 mod ghost;
 mod logfile;
 mod privacy;
 mod trace;
+use fixwatch::FixWatch;
 use privacy::Policy;
 use trace::Trace;
 
@@ -55,6 +57,8 @@ const UNDERLINE_FADE_MS: u32 = 1500;
 /// Electron apps can take a while to update what UIA sees.
 const FIX_CHECK_RETRIES: u8 = 2;
 const FIX_RECHECK_AFTER: Duration = Duration::from_millis(200);
+/// How long a captured key may be on its way before the user's keys are let through again.
+const CAPTURE_DEADLINE: Duration = Duration::from_secs(1);
 /// How long a fix waits for the language model's view of the word, with the keys free. A fix
 /// that needs that view and gets no answer in time, or before the next key, is not typed.
 const MODEL_CHECK_TIMEOUT: Duration = Duration::from_millis(300);
@@ -67,6 +71,10 @@ const DEFAULT_MODEL: &str = "gemma-3-1b-pt";
 /// Terminals: UIA reports the whole screen buffer, not an edit field, so the shadow buffer
 /// is the only context and editability is assumed.
 const TERMINAL_EXES: &[&str] = &["windowsterminal.exe", "conhost.exe", "openconsole.exe", "wezterm-gui.exe", "alacritty.exe"];
+
+/// Apps that lose and swap letters when keys come in one burst, as a gap between them avoids.
+/// An app where a fix read back wrong joins them until the app ends (`App::bursts_fail`).
+const BURSTS_FAIL_EXES: &[&str] = &["notepad.exe"];
 
 enum Msg {
     /// A hook event and how many keys and clicks had reached the app with it.
@@ -202,8 +210,8 @@ struct App {
     /// the token that withdraws the question: asked when the word started, so a fix at its
     /// end rarely waits.
     ahead: Option<(String, Answer, CancellationToken)>,
-    /// (event id, applied at, shadow length right after) of the last auto fix awaiting an outcome.
-    pending_fix_event: Option<(i64, Instant, usize)>,
+    /// The last auto fix, until its outcome is known.
+    fix_watch: Option<FixWatch>,
     pending_completion_event: Option<i64>,
     completion_latency_ms: u32,
     /// Raw streamed text of the current completion, before healing strips the partial word.
@@ -225,9 +233,10 @@ struct App {
     /// Keys the hook swallowed during an injection, replayed once the channel has drained.
     replay: String,
     replay_at: Option<Instant>,
-    /// `Captured` events received; capture ends only when this matches the hook's count.
+    /// The number of the last captured character that came in; capture ends only when it is
+    /// the hook's last one too.
     captured_seen: u64,
-    /// Capture ends by then even if a captured key never arrived.
+    /// Capture is given up by then, a second after the last captured key came in.
     capture_deadline: Option<Instant>,
     /// A click may have moved the caret: re-read the field once it has landed.
     resync_at: Option<Instant>,
@@ -255,6 +264,8 @@ struct App {
     style: GhostStyle,
     last_exe: String,
     last_hwnd: isize,
+    /// `FocusInfo::window` of the last field seen.
+    last_window: isize,
     /// `FocusInfo::element` of the last field seen, 0 when unknown.
     last_element: u64,
     /// The window whose field last gave its text through UIA. Once a field has, a fix there
@@ -263,6 +274,8 @@ struct App {
     /// How fixes landed per app (`Store::landing`), cached; refreshed with each check.
     landing: HashMap<String, Landing>,
     in_terminal: bool,
+    /// Apps that need a gap between the keys sent to them (`BURSTS_FAIL_EXES`).
+    bursts_fail: HashSet<String>,
 }
 
 impl App {
@@ -366,6 +379,7 @@ impl App {
 
     fn on_ui_command(&mut self, cmd: UiCommand) {
         log::info!("ui: {}", logfile::kind(&cmd));
+        self.withdraw_planned("a setting changed");
         match cmd {
             UiCommand::SetEnabled(b) => self.on_tray(TrayEvent::Enabled(b)),
             UiCommand::PauseMinutes(m) => self.on_tray(TrayEvent::PauseMinutes(m)),
@@ -439,11 +453,10 @@ impl App {
     fn resync(&mut self) {
         self.cancel_ghost();
         self.pending = false;
+        self.forget_text();
         if self.in_terminal {
-            self.shadow.reset_unknown();
             return;
         }
-        self.shadow.reset_unknown();
         if self.keys_in_flight() {
             self.resync_at = Some(Instant::now() + Duration::from_millis(50));
             return;
@@ -453,8 +466,28 @@ impl App {
             if self.keys_in_flight() {
                 self.resync_at = Some(Instant::now() + Duration::from_millis(50));
             } else {
-                self.shadow.reset(&fixgate::field_text(&t));
+                self.take_text(&fixgate::field_text(&t));
             }
+        }
+    }
+
+    /// The shadow no longer describes the field. A fix not compared with the field by now can
+    /// no longer be: the next shadow is read from the field itself.
+    fn forget_text(&mut self) {
+        self.shadow.reset_unknown();
+        self.fix_check = None;
+        if let Some(w) = &mut self.fix_watch {
+            w.lose_sight();
+        }
+    }
+
+    /// Takes `field`, the text before the caret, as the shadow.
+    fn take_text(&mut self, field: &str) {
+        let old = self.shadow.text().chars().count();
+        self.shadow.reset(field);
+        let new = field.chars().count();
+        if let Some(w) = &mut self.fix_watch {
+            w.read_again(old, new, new < CONTEXT_CHARS);
         }
     }
 
@@ -462,7 +495,7 @@ impl App {
     /// caret has reached the app.
     fn resync_soon(&mut self) {
         self.cancel_ghost();
-        self.shadow.reset_unknown();
+        self.forget_text();
         self.prev_boundary = None;
         self.resync_at = Some(Instant::now() + Duration::from_millis(150));
     }
@@ -483,7 +516,7 @@ impl App {
         }
         let field = fixgate::field_text(&field);
         match fixgate::compare(&field, self.shadow.text()) {
-            fixgate::Tail::Same => self.shadow.reset(&field),
+            fixgate::Tail::Same => self.take_text(&field),
             fixgate::Tail::Behind => {}
             fixgate::Tail::Different => {
                 log::debug!("field text differs from the shadow; reading it again");
@@ -503,11 +536,12 @@ impl App {
                     self.last_exe = fi.exe.clone();
                     self.last_hwnd = fi.hwnd;
                     // A different window means the shadow buffer describes the wrong field.
-                    self.shadow.reset_unknown();
+                    self.forget_text();
                 } else if fi.element != 0 && self.last_element != 0 && fi.element != self.last_element {
                     // Another input of the same window, such as the next field of a web form.
-                    self.shadow.reset_unknown();
+                    self.forget_text();
                 }
+                self.last_window = fi.window;
                 if fi.element != 0 {
                     self.last_element = fi.element;
                 }
@@ -685,6 +719,19 @@ impl App {
         }
     }
 
+    /// Tells, while keys go in, whether the caret can still be where it was after the last event
+    /// handled: no key or click has reached an app since, the same window is in front, and no
+    /// Alt or Win is held. Clicks and shortcuts go through while text keys are held.
+    fn steady(&self) -> impl Fn() -> bool {
+        let (swallow, applied, window) = (self.swallow.clone(), self.applied, self.last_window);
+        move || swallow.passed() == applied && cc_context::foreground() == window && !cc_inject::alt_or_win_held()
+    }
+
+    /// The gap between keys typed into this app.
+    fn key_gap(&self) -> Duration {
+        if self.bursts_fail.contains(&self.last_exe) { Duration::from_millis(fix_key_gap_ms()) } else { Duration::ZERO }
+    }
+
     /// Types the ghost, or its next word unless `whole`. False when there is none.
     fn accept(&mut self, whole: bool) -> bool {
         if self.ghost.is_empty() {
@@ -694,16 +741,15 @@ impl App {
         self.overlay.hide();
         self.ghost_visible = false;
         self.swallow.set_ghost_visible(false);
-        // A key that reached the app after the Tab would put the text in the wrong place.
-        if !self.swallow.begin_capture(self.applied) {
+        // A key that reached the app after the Tab, or another window in front, would put the
+        // text in the wrong place.
+        let steady = self.steady();
+        if !steady() || !self.swallow.begin_capture(self.applied) {
             log::debug!("completion not inserted: typed ahead of it");
             self.trace.say("hidden", &self.last_exe, 0, self.hides);
             self.cancel_ghost();
             self.pending = true;
             return true;
-        }
-        if let Some(id) = self.pending_completion_event.take() {
-            self.outcome(id, Outcome::Accepted);
         }
         let text = if whole {
             std::mem::take(&mut self.ghost)
@@ -712,17 +758,22 @@ impl App {
             std::mem::replace(&mut self.ghost, rest)
         };
         log::debug!("inject {} characters", text.chars().count());
-        // Ctrl is still down from Ctrl+Tab and would turn the letters into shortcuts.
-        let result = cc_inject::release_ctrl().and_then(|()| match accept_mode() {
-            Accept::Keys => cc_inject::type_text_keys(&text, Duration::ZERO),
-            Accept::Unicode => cc_inject::type_text(&text),
-            Accept::Paste => cc_inject::paste_text(&text),
-        });
+        let result = match accept_mode() {
+            Accept::Keys => cc_inject::type_text_keys(&text, self.key_gap(), &steady),
+            Accept::Unicode => cc_inject::type_text(&text).map(|()| true),
+            Accept::Paste => cc_inject::paste_text(&text).map(|()| true),
+        };
         self.end_capture();
-        if let Err(e) = result {
-            log::warn!("inject failed: {e:#}");
+        if !matches!(result, Ok(true)) {
+            match result {
+                Err(e) => log::warn!("inject failed: {e:#}"),
+                _ => log::info!("completion stopped half way: the caret may have moved"),
+            }
             self.resync_soon();
             return true;
+        }
+        if let Some(id) = self.pending_completion_event.take() {
+            self.outcome(id, Outcome::Accepted);
         }
         for c in text.chars() {
             self.shadow.push(c);
@@ -847,9 +898,9 @@ impl App {
     }
 
     /// Something happened before the model answered about the planned fix.
-    fn withdraw_planned(&mut self) {
+    fn withdraw_planned(&mut self, why: &str) {
         if let Some(p) = self.planned.take() {
-            self.leave(&p.c, p.word, "typed ahead of it");
+            self.leave(&p.c, p.word, why);
         }
     }
 
@@ -888,23 +939,25 @@ impl App {
         // model's view of the word first.
         let guessed = c.rule == "spell" && c.severity == Severity::S0 && !cc_correct::is_doubled_letter_typo(&c.original, &c.replacement);
         if guess || guessed {
-            match self.settle(&ctx, &c, guess) {
-                Verdict::Type(fix) => {
+            let verdict = self.settle(&ctx, &c, guess);
+            let late = since.elapsed() >= MODEL_CHECK_TIMEOUT;
+            match verdict {
+                Verdict::Type(fix) if !late => {
                     if guess || fix != c.replacement {
                         c.rule = CONTEXT_RULE.into();
                     }
                     c.replacement = fix;
                 }
-                Verdict::Wait if since.elapsed() < MODEL_CHECK_TIMEOUT => {
+                Verdict::Wait if !late => {
                     self.planned = Some(Planned { c, guess, word, sentence, boundary, hwnd, element, since });
-                    return;
-                }
-                Verdict::Wait => {
-                    self.leave(&c, word, "the model gave no answer in time");
                     return;
                 }
                 Verdict::Leave(why) => {
                     self.leave(&c, word, why);
+                    return;
+                }
+                Verdict::Type(_) | Verdict::Wait => {
+                    self.leave(&c, word, "the model gave no answer in time");
                     return;
                 }
             }
@@ -971,8 +1024,12 @@ impl App {
             let w = (typed.chars().count() as f32 * self.style.font_px * 0.55) as i32;
             self.overlay.show_underline(cc_overlay::Rect { x: r.x - w, y: r.y, w, h: r.h }, UNDERLINE_FADE_MS);
         }
-        if let Some((id, _, _)) = self.pending_fix_event.replace((event_id, Instant::now(), self.shadow.text().chars().count())) {
-            self.outcome(id, Outcome::Kept);
+        let len = self.shadow.text().chars().count();
+        let end = len.saturating_sub(1);
+        let word = end.saturating_sub(c.replacement.chars().count())..end;
+        let watch = FixWatch::new(event_id, word, self.shadow.anchored() && len < CONTEXT_CHARS);
+        if let Some(before) = self.fix_watch.replace(watch) {
+            self.outcome(before.event_id, Outcome::Kept);
         }
         // Keys typed while the fix went in come after it, so Backspace then is a Backspace.
         if self.swallow.captured() == captured_before {
@@ -1012,8 +1069,8 @@ impl App {
     /// Deletes `delete` from before the caret and types `typed`, keeping the shadow in step.
     fn replace_tail(&mut self, delete: &str, typed: &str) -> bool {
         let del = delete.chars().count();
-        let gap = Duration::from_millis(fix_key_gap_ms());
         let passed = self.applied;
+        let steady = self.steady();
         // Ctrl, Alt or Win held would turn Backspace into delete-word or a shortcut. Ctrl+Alt+Z
         // (revert) is usually still being released here, so give the modifiers a moment.
         let wait_until = Instant::now() + Duration::from_millis(500);
@@ -1028,7 +1085,7 @@ impl App {
         }
         // Let the boundary key that triggered us settle in the target before deleting behind it.
         std::thread::sleep(Duration::from_millis(fix_pre_delay_ms()));
-        if cc_inject::shortcut_modifier_held() || self.swallow.passed() != passed {
+        if cc_inject::shortcut_modifier_held() || !steady() {
             self.dropped("edit", "a shortcut key is held or the caret may have moved");
             self.end_capture();
             return false;
@@ -1038,21 +1095,27 @@ impl App {
             self.end_capture();
             return false;
         }
-        let result = match fix_inject_mode().as_str() {
-            "fast" => cc_inject::backspace(del).and_then(|_| cc_inject::type_text(typed)),
-            "paste" => cc_inject::backspace_slow(del, gap).and_then(|_| cc_inject::paste_text(typed)),
-            "keys-burst" => cc_inject::backspace(del).and_then(|_| cc_inject::type_text_keys(typed, Duration::ZERO)),
-            "keys-slow" => cc_inject::backspace_slow(del, gap).and_then(|_| cc_inject::type_text_keys(typed, gap)),
-            "slow" => cc_inject::backspace_slow(del, gap).and_then(|_| cc_inject::type_text_slow(typed, gap)),
-            // Default: Notepad drops some of a burst of identical Backspace presses, so space
-            // them out; the replacement itself can go in one burst of real key events.
-            _ => cc_inject::backspace_slow(del, gap).and_then(|_| cc_inject::type_text_keys(typed, Duration::ZERO)),
-        };
+        let result = self.type_edit(del, typed, steady);
         self.end_capture();
-        if let Err(e) = result {
-            log::warn!("correction inject failed: {e:#}");
-            self.resync();
-            return false;
+        match result {
+            Ok(None) => {}
+            Ok(Some(0)) => {
+                self.dropped("edit", "the caret may have moved");
+                self.resync_soon();
+                return false;
+            }
+            // Going on would edit another place.
+            Ok(Some(deleted)) => {
+                log::warn!("edit stopped half way, after {deleted} of {del} Backspaces: the caret may have moved");
+                self.trace.say("dropped", &self.last_exe, deleted, "stopped half way");
+                self.resync_soon();
+                return false;
+            }
+            Err(e) => {
+                log::warn!("correction inject failed: {e:#}");
+                self.resync();
+                return false;
+            }
         }
         for _ in 0..del {
             self.shadow.backspace();
@@ -1063,6 +1126,28 @@ impl App {
         self.last_key = Instant::now() + inject_settle(del + typed.chars().count());
         self.pending = true;
         true
+    }
+
+    /// Presses Backspace `del` times and types `typed`, for as long as `steady` says so.
+    /// Some(n) when it was stopped after n Backspaces, 0 being before anything changed.
+    fn type_edit(&self, del: usize, typed: &str, steady: impl Fn() -> bool) -> anyhow::Result<Option<usize>> {
+        let mode = fix_inject_mode();
+        if mode == "keys" && self.key_gap().is_zero() {
+            // In one piece, so nothing can come between.
+            return if steady() { cc_inject::retype(del, typed).map(|()| None) } else { Ok(Some(0)) };
+        }
+        let gap = Duration::from_millis(fix_key_gap_ms());
+        let deleted = cc_inject::backspace_slow(del, if mode == "fast" { Duration::ZERO } else { gap }, &steady)?;
+        if deleted < del || !steady() {
+            return Ok(Some(deleted));
+        }
+        let done = match mode.as_str() {
+            "fast" => cc_inject::type_text(typed).map(|()| true),
+            "paste" => cc_inject::paste_text(typed).map(|()| true),
+            "slow" => cc_inject::type_text_slow(typed, gap).map(|()| true),
+            _ => cc_inject::type_text_keys(typed, gap, &steady),
+        }?;
+        Ok((!done).then_some(deleted))
     }
 
     /// Whether the text before the caret ends with `delete` (`fixgate::ready_for`). A field
@@ -1082,26 +1167,21 @@ impl App {
     fn end_capture(&mut self) {
         let now = Instant::now();
         self.replay_at = Some(now + Duration::from_millis(30));
-        self.capture_deadline.get_or_insert(now + Duration::from_secs(1));
+        self.capture_deadline.get_or_insert(now + CAPTURE_DEADLINE);
     }
 
-    /// Ends the capture once every captured key has arrived and been replayed.
+    /// Ends the capture once every captured key has arrived and been replayed. Runs right
+    /// after `flush_replay`.
     fn release_capture(&mut self) {
         let now = Instant::now();
-        let all_in = self.captured_seen == self.swallow.captured() && self.replay.is_empty();
-        let overdue = self.capture_deadline.is_some_and(|t| now >= t);
-        if !all_in && !overdue {
-            self.replay_at = Some(now + Duration::from_millis(5));
-            return;
-        }
-        if !all_in {
-            log::warn!("capture released with captured keys still missing");
-            self.captured_seen = self.swallow.captured();
-            if !self.replay.is_empty() {
-                self.replay_at = Some(now);
+        if !self.swallow.end_capture(self.captured_seen) {
+            if self.capture_deadline.is_some_and(|t| now < t) {
+                self.replay_at = Some(now + Duration::from_millis(5));
+                return;
             }
+            log::warn!("capture given up with captured keys still missing");
+            self.captured_seen = self.swallow.give_up_capture();
         }
-        self.swallow.end_capture();
         self.capture_deadline = None;
     }
 
@@ -1145,6 +1225,7 @@ impl App {
             fixgate::PAUSE.as_secs()
         );
         self.trace.say("checked", &self.last_exe, 0, "failed");
+        self.bursts_fail.insert(self.last_exe.clone());
         self.record_fix_check(check.event_id, false);
         self.breaker.trip(check.hwnd, Instant::now());
         self.tray.set_status("Auto-fix paused here for a minute: a fix did not land as expected");
@@ -1191,22 +1272,27 @@ impl App {
         }
         let keys = std::mem::take(&mut self.replay);
         log::debug!("replay {} keys", keys.chars().count());
+        let mut failed = false;
         for c in keys.chars() {
+            let gap = self.key_gap();
+            let sent = match c {
+                '\u{8}' => cc_inject::backspace_slow(1, gap, || true).map(|_| ()),
+                _ => cc_inject::type_text_keys(c.encode_utf8(&mut [0; 4]), gap, || true).map(|_| ()),
+            };
+            if let Err(e) = sent {
+                log::warn!("a held key could not be typed: {e:#}");
+                failed = true;
+                continue;
+            }
             let ev = match c {
-                '\u{8}' => {
-                    let _ = cc_inject::backspace(1);
-                    HookEvent::Backspace
-                }
-                '\n' => {
-                    let _ = cc_inject::type_text_keys("\n", Duration::ZERO);
-                    HookEvent::Enter
-                }
-                _ => {
-                    let _ = cc_inject::type_text_keys(&c.to_string(), Duration::ZERO);
-                    HookEvent::Char(c)
-                }
+                '\u{8}' => HookEvent::Backspace,
+                '\n' => HookEvent::Enter,
+                _ => HookEvent::Char(c),
             };
             self.on_key(self.applied, ev);
+        }
+        if failed {
+            self.resync_soon();
         }
     }
 
@@ -1230,7 +1316,7 @@ impl App {
             }
             log::info!("added a word to the personal dictionary");
         }
-        self.pending_fix_event = None;
+        self.fix_watch = None;
         self.outcome(fix.event_id, Outcome::Reverted);
         self.note_undo();
         self.undone.insert((fix.original.to_lowercase(), fix.replacement.to_lowercase()));
@@ -1263,11 +1349,17 @@ impl App {
         // program's keys, an event lost on the way.
         let unseen = seq > self.applied + 1;
         self.applied = self.applied.max(seq);
-        if let HookEvent::Captured(c) = ev {
-            // The hook swallowed it, so it is replayed even while paused. It comes after
-            // whatever was going in, so that can no longer be undone with Backspace.
-            self.captured_seen += 1;
+        if let HookEvent::Captured(c, number) = ev {
+            // The hook swallowed it, so it is replayed even while paused, or after its capture
+            // was given up. It comes after whatever was going in, so that can no longer be
+            // undone with Backspace.
+            self.captured_seen = self.captured_seen.max(number);
             self.replay.push(c);
+            let now = Instant::now();
+            self.replay_at.get_or_insert(now);
+            if let Some(deadline) = &mut self.capture_deadline {
+                *deadline = now + CAPTURE_DEADLINE;
+            }
             self.last_fix = None;
             return;
         }
@@ -1285,7 +1377,7 @@ impl App {
         self.last_key = Instant::now();
         let modifier_only = matches!(ev, HookEvent::Other(vk) if is_modifier_vk(vk));
         if !modifier_only {
-            self.withdraw_planned();
+            self.withdraw_planned("typed ahead of it");
         }
         if self.last_fix.is_some() && !modifier_only && ev != HookEvent::RevertRequested {
             self.last_fix = None;
@@ -1293,6 +1385,11 @@ impl App {
         }
         match ev {
             HookEvent::Char(c) => {
+                let len = self.shadow.text().chars().count();
+                if let Some(fix) = self.fix_watch.take_if(|w| w.typed_over(len)) {
+                    self.outcome(fix.event_id, Outcome::Overwritten);
+                    self.note_undo();
+                }
                 self.shadow.push(c);
                 if fixgate::closes_word(c) {
                     self.on_word_boundary(c);
@@ -1322,13 +1419,8 @@ impl App {
             }
             HookEvent::Backspace => {
                 self.shadow.backspace();
-                if let Some((id, _, len)) = self.pending_fix_event {
-                    if self.shadow.text().chars().count() < len {
-                        self.pending_fix_event = None;
-                        self.outcome(id, Outcome::Overwritten);
-                        self.note_undo();
-                    }
-                }
+                let len = self.shadow.text().chars().count();
+                self.fix_watch.take_if(|w| !w.survives(len));
                 self.cancel_ghost();
                 self.pending = true;
             }
@@ -1355,7 +1447,7 @@ impl App {
             HookEvent::Left | HookEvent::Right | HookEvent::Nav | HookEvent::Other(_) => self.resync_soon(),
             HookEvent::RevertRequested => self.revert_fix(),
             HookEvent::Click => self.resync_soon(),
-            HookEvent::Captured(_) => {}
+            HookEvent::Captured(..) => {}
         }
     }
 
@@ -1489,6 +1581,7 @@ impl App {
 
     fn on_tray(&mut self, ev: TrayEvent) {
         log::info!("tray: {ev:?}");
+        self.withdraw_planned("a setting changed");
         match ev {
             TrayEvent::Enabled(b) => {
                 self.enabled = b;
@@ -1511,7 +1604,8 @@ impl App {
             }
             TrayEvent::ShowMetrics => self.refresh_status(true),
             TrayEvent::Model(id) => {
-                if cc_engine::model_spec(&id).is_some() && (id != self.model_id || !self.engine_ready) {
+                // The running model too: that calls off a change that is still downloading.
+                if cc_engine::model_spec(&id).is_some() {
                     self.engine.load(&id);
                 }
             }
@@ -1590,6 +1684,11 @@ impl App {
         }
         if was_ready && !self.engine_ready {
             self.cancel_ghost();
+        }
+        // What the model before was asked says nothing about this one.
+        self.withdraw_planned("the model changed");
+        if let Some((_, _, cancel)) = self.ahead.take() {
+            cancel.cancel();
         }
         self.push_state();
         self.push_ui_settings();
@@ -1680,11 +1779,14 @@ impl App {
         while let Ok(cmd) = self.ui_cmds.try_recv() {
             self.on_ui_command(cmd);
         }
-        if let Some((id, at, _)) = self.pending_fix_event {
-            if at.elapsed() >= KEPT_AFTER {
-                self.pending_fix_event = None;
-                self.outcome(id, Outcome::Kept);
-            }
+        if let Some(fix) = self.fix_watch.take_if(|w| w.since.elapsed() >= KEPT_AFTER) {
+            self.outcome(fix.event_id, Outcome::Kept);
+        }
+        // Another window can come to the front without any key or click.
+        if self.ghost_visible && cc_context::foreground() != self.last_window {
+            self.hides = "window";
+            self.cancel_ghost();
+            self.hides = "other";
         }
         if due(self.last_status, STATUS_EVERY) {
             self.refresh_status(false);
@@ -1728,7 +1830,9 @@ impl App {
                 self.try_fix(p);
             }
         }
-        if self.pending && self.planned.is_none() && self.last_key.elapsed() >= DEBOUNCE {
+        // A fix is compared with the field first: asking for a completion takes the field's
+        // text as the shadow, and then the two always agree.
+        if self.pending && self.planned.is_none() && self.fix_check.is_none() && self.last_key.elapsed() >= DEBOUNCE {
             self.request_completion();
         }
     }
@@ -1943,7 +2047,7 @@ fn start() -> anyhow::Result<()> {
         demoted,
         undone,
         ahead: None,
-        pending_fix_event: None,
+        fix_watch: None,
         pending_completion_event: None,
         completion_latency_ms: 0,
         raw: String::new(),
@@ -1993,10 +2097,12 @@ fn start() -> anyhow::Result<()> {
         style: GhostStyle::default(),
         last_exe: String::new(),
         last_hwnd: 0,
+        last_window: 0,
         last_element: 0,
         text_hwnd: 0,
         landing: HashMap::new(),
         in_terminal: false,
+        bursts_fail: BURSTS_FAIL_EXES.iter().map(|exe| exe.to_string()).collect(),
     };
     // Loads on the engine's own thread: typos are fixed, and the tray answers, meanwhile.
     app.engine.load(&model_id);
@@ -2011,7 +2117,7 @@ fn start() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// CC_FIX_INJECT=slow (default) | paste | fast: how a correction is written into the field.
+/// CC_FIX_INJECT=keys (default) | slow | paste | fast: how a correction is written into the field.
 fn fix_inject_mode() -> String {
     static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     MODE.get_or_init(|| std::env::var("CC_FIX_INJECT").unwrap_or_else(|_| "keys".into())).clone()
@@ -2023,7 +2129,7 @@ fn fix_pre_delay_ms() -> u64 {
     *D.get_or_init(|| std::env::var("CC_FIX_PRE_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(40))
 }
 
-/// Gap between injected keys in slow mode (CC_FIX_KEY_GAP_MS, default 4).
+/// Gap between injected keys that must not come in one burst (CC_FIX_KEY_GAP_MS, default 12).
 fn fix_key_gap_ms() -> u64 {
     static GAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GAP.get_or_init(|| std::env::var("CC_FIX_KEY_GAP_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(12))
