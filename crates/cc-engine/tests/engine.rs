@@ -27,6 +27,7 @@ fn main() {
         ("a_model_that_does_not_start_leaves_the_old_one_answering", change_fails),
         ("a_failed_download_leaves_the_old_model_answering", download_fails),
         ("a_download_does_not_stop_the_old_model", download_in_background),
+        ("a_server_that_ends_during_a_download_comes_back_and_the_download_goes_on", ends_during_download),
     ];
     // One at a time: engines side by side would race for a free port.
     let mut failed = 0;
@@ -300,4 +301,20 @@ fn download_in_background() {
     assert!(t0.elapsed() < Duration::from_millis(900), "{:?}", t0.elapsed());
     ready(&statuses, "slow");
     assert_eq!(ask(&engine).as_deref(), Ok("slow"));
+}
+
+fn ends_during_download() {
+    let models = Models::new("both").with("frail", "end=1").with("slow", "");
+    let (engine, statuses) = models.engine();
+    engine.load("frail");
+    ready(&statuses, "frail");
+    engine.load("slow");
+    let _ = (ask(&engine), ask(&engine));
+    wait_for(&statuses, "down", |s| matches!(s, Status::Down { retry: Some(_), .. }));
+    ready(&statuses, "frail");
+    assert_eq!(ask(&engine).as_deref(), Ok("frail"));
+    ready(&statuses, "slow");
+    assert_eq!(ask(&engine).as_deref(), Ok("slow"));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(statuses.try_iter().next(), None, "one server, left alone");
 }
