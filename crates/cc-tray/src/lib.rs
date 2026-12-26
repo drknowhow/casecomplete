@@ -381,9 +381,9 @@ impl Ui {
             ID_QUIT => Some(TrayEvent::Quit),
             other => {
                 if let Some(idx) = MODELS.iter().position(|(model_id, _, _)| *model_id == other) {
-                    let changed = idx != self.model;
                     self.select_model(idx);
-                    return changed.then(|| TrayEvent::Model(MODELS[idx].1.to_owned()));
+                    // Also when it was selected: that retries a model that could not be loaded.
+                    return Some(TrayEvent::Model(MODELS[idx].1.to_owned()));
                 }
                 let idx = LEVELS.iter().position(|(level_id, _, _)| *level_id == other)?;
                 let changed = idx != self.level;

@@ -52,6 +52,8 @@ pub struct UiSettings {
     pub profile_dir: String,
     pub autostart: bool,
     pub status_line: String,
+    /// Why there are no suggestions now (loading, failed); empty while the model answers.
+    pub engine: String,
 }
 
 /// What the model saw for the most recent suggestion (the dashboard's Context page).

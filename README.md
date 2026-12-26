@@ -39,7 +39,7 @@
 | **Fixes typos on the space bar** | `thhe` becomes `the`, `becuase` becomes `because`, the instant you finish the word. A brief blue underline shows what moved. Press `←` within 3 seconds to undo. |
 | **Finishes your sentences** | Pause for a moment and grey ghost text completes the sentence. `Tab` accepts it and offers the next one. `Ctrl+Tab` takes one word. `Esc` dismisses. |
 | **Learns how you write** | Retype a word you just closed and the pair becomes an autocorrect entry. Undo a fix twice and the word joins your dictionary. Rules you keep undoing stop auto-applying. |
-| **Works everywhere** | Mail, chat, browsers, editors, terminals. It was built with Claude Code's prompt in mind. |
+| **Works everywhere** | Mail, chat, browsers, editors. In terminals, Claude Code's prompt included, it fixes typos and shows no grey text. |
 | **Keeps your secrets** | Card numbers, SSNs, IBANs, account numbers and `password:` style secrets never reach the model. Banking and health sites are off by default. |
 
 A tray icon opens a flyout with today's numbers and the switches. The dashboard shows acceptance over time, latency, per-app stats, what it learned, and exactly what the model saw for the last suggestion.
@@ -76,6 +76,7 @@ Everything is local. The only network calls are the one-time downloads of llama.
 
 - Text with a card number, SSN, IBAN, a long digit run, or a secret after a label such as `password:` gets no completion, no fix, and no log entry.
 - `privacy.toml` in your profile lists apps and window-title fragments where the assistant stays off (banking, health portals, password managers by default). Edit it freely.
+- The log file `casecomplete.log` holds no typed text.
 - The event log keeps typos and their fixes and the text of accepted suggestions. The sentence around a fix is stored only if you set `store_context = true`.
 - Profile data lives in `%LOCALAPPDATA%\CaseComplete\profiles\default`. Delete the folder and it forgets everything.
 
@@ -88,7 +89,7 @@ cargo build --release
 powershell -File installer\build.ps1     # builds installer\out\CaseComplete-<version>.msi
 ```
 
-`CC_CONSOLE=1` opens a console with the log; otherwise the log is `%LOCALAPPDATA%\CaseComplete\casecomplete.log`. Other knobs: `CC_MODEL`, `CC_MIN_CONFIDENCE`, `CC_AUTO_APPLY_UP_TO` (`off|S0|S1|S2`), `CC_FIX_INJECT` (`keys|slow|paste|fast`).
+`CC_CONSOLE=1` opens a console with the log; otherwise the log is `%LOCALAPPDATA%\CaseComplete\casecomplete.log`. Other knobs: `CC_MODEL`, `CC_MIN_CONFIDENCE`, `CC_AUTO_APPLY_UP_TO` (`off|S0|S1|S2`), `CC_FIX_INJECT` (`keys|slow|paste|fast`), `CC_INJECT` (how accepted text goes in: `keys|type|paste`). For test drivers, `CC_ACCEPT_INJECTED=1` takes other programs' key presses as typing and `CC_STATUS=<file>` appends what the app does as JSON lines, without text.
 
 ### Layout
 
@@ -96,7 +97,7 @@ powershell -File installer\build.ps1     # builds installer\out\CaseComplete-<ve
 |---|---|
 | `cc-hook` | low-level keyboard hook, shadow buffer, key capture during injection |
 | `cc-context` | UI Automation: caret position, text before the caret, focused app |
-| `cc-engine` | llama-server sidecar, model download, streaming completions |
+| `cc-engine` | llama-server sidecar and its restarts, model download, streaming completions |
 | `cc-correct` | Harper-based checker with severity levels, autocorrect list, dictionary |
 | `cc-overlay` | ghost-text overlay window (Direct2D) |
 | `cc-inject` | SendInput and clipboard injection strategies |

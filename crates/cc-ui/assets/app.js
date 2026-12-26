@@ -110,6 +110,7 @@
   function statusOf(st) {
     if (!st || !st.enabled) return { cls: 'off', text: 'Off' };
     if (isPaused(st)) return { cls: 'paused', text: 'Paused' };
+    if (st.engine) return { cls: 'paused', text: st.engine.startsWith('Suggestions off') ? 'Suggestions off' : 'Loading' };
     return { cls: 'on', text: 'Ready' };
   }
   function profileName(st) {

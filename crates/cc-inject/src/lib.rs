@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThre
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
-    VK_HOME, VK_INSERT, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
     VK_V,
 };
 
@@ -118,6 +118,15 @@ pub fn shortcut_modifier_held() -> bool {
     [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(key_held)
 }
 
+/// Lets go of Ctrl if it is held, so that what is typed next is text and not shortcuts. The
+/// user's own release later does nothing more.
+pub fn release_ctrl() -> anyhow::Result<()> {
+    if !key_held(VK_CONTROL) {
+        return Ok(());
+    }
+    send(&[vk_event(VK_LCONTROL.0, true, false), vk_event(VK_RCONTROL.0, true, true)])
+}
+
 /// Records for one character: modifiers down, key down/up, modifiers up; or a unicode pair.
 /// `scan` is `VkKeyScanEx` under the target's layout. A held modifier would change what the
 /// key types and Caps Lock would flip a letter's case, so in those states the character goes
@@ -160,8 +169,12 @@ pub(crate) fn char_inputs(ch: char, scan: impl Fn(u16) -> i16, live: Live) -> Ve
 
 /// Inserts `text` by placing it on the clipboard and sending Ctrl+V, then restores the
 /// previous clipboard text. Slower than `type_text` but immune to apps that garble long
-/// bursts of KEYEVENTF_UNICODE input.
+/// bursts of KEYEVENTF_UNICODE input. Only plain text can be put back, so with anything else
+/// on the clipboard (a picture, files, formatted text) `text` is typed instead.
 pub fn paste_text(text: &str) -> anyhow::Result<()> {
+    if !clipboard::formats()?.iter().all(|f| clipboard::PLAIN.contains(f)) {
+        return type_text_keys(text, std::time::Duration::ZERO);
+    }
     let previous = clipboard::get_text();
     clipboard::set_text(text)?;
     press(VK_V.0, true, false, false)?;
@@ -176,10 +189,14 @@ mod clipboard {
     use anyhow::{bail, Context, Result};
     use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard, SetClipboardData,
     };
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-    use windows::Win32::System::Ole::CF_UNICODETEXT;
+    use windows::Win32::System::Ole::{CF_LOCALE, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
+
+    /// The formats of plain text. Windows makes the others from CF_UNICODETEXT.
+    pub const PLAIN: [u32; 4] =
+        [CF_UNICODETEXT.0 as u32, CF_TEXT.0 as u32, CF_OEMTEXT.0 as u32, CF_LOCALE.0 as u32];
 
     struct Open;
 
@@ -203,6 +220,14 @@ mod clipboard {
                 let _ = CloseClipboard();
             }
         }
+    }
+
+    /// The formats of what is on the clipboard; none when it is empty.
+    pub fn formats() -> Result<Vec<u32>> {
+        let _open = Open::new()?;
+        // SAFETY: the clipboard is open on this thread; 0 starts and ends the list.
+        let after = |f| Some(unsafe { EnumClipboardFormats(f) }).filter(|f| *f != 0);
+        Ok(std::iter::successors(after(0), |f| after(*f)).collect())
     }
 
     pub fn get_text() -> Option<String> {

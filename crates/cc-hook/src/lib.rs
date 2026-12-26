@@ -471,7 +471,7 @@ fn handle_key(msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
         return false;
     }
     if kb.dwExtraInfo == OWN_EXTRA_INFO {
-        log::trace!("own vk={:#x} scan={:#x} flags={:#x}", kb.vkCode, kb.scanCode, kb.flags.0);
+        log::trace!("own key flags={:#x}", kb.flags.0);
         return false;
     }
 

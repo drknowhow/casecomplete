@@ -17,10 +17,15 @@
 //!   provides `completion_probabilities` (request `n_probs: 1`), else None.
 //! - `prompt` is raw text (no chat template).
 
+//! - `Engine`: owns the sidecar on a thread of its own, loads and changes the model, starts
+//!   a server again that ended or went silent, and puts a deadline on every request.
+
 mod assets;
 mod completion;
+mod engine;
 mod sidecar;
 
 pub use assets::{ensure_assets, ensure_assets_for, model_installed, model_spec, Assets, ModelSpec, MODELS};
 pub use completion::{Completion, CompletionClient};
+pub use engine::{model_label, Answer, Engine, Event, Fetch, Limits, Status};
 pub use sidecar::Sidecar;
