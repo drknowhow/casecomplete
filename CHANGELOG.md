@@ -9,6 +9,11 @@
 - The log no longer holds typed text at any level. The first start replaces an older log, which had words from fixes and suggestions in it
 - An accepted suggestion is typed instead of pasted, so the clipboard keeps what you copied, pictures and files included
 - Your keys are held only while a fix goes in, no longer while the model thinks. If you type on before its answer, that fix is skipped
+- A fix goes in as one piece, so a click, a shortcut or another window that comes to the front can no longer send part of it elsewhere. If one of them came first, the fix is left out
+- Notepad could lose letters while a fix or a suggestion went in. Its keys are now spaced out, and so are those of any app where a fix is read back wrong. A click during such a fix stops it, which can leave the word cut short
+- Deleting a whole sentence no longer counts as undoing the fix in it, which paused auto-fix for a minute
+- `wether` is left as you typed it, since it is a word
+- A key typed at the very end of a fix could stay unseen until the next fix. It now always comes out at once
 - No grey suggestions in terminals, whose text cannot be read back to check that a suggestion still fits. Typos are still fixed there
 - Ctrl+Tab no longer ends the app when the next word is followed by a no-break space
 - A second copy of the app says that one is running and quits

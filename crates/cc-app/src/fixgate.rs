@@ -220,8 +220,8 @@ pub fn model_pick_tuned(
     (lp >= PICK_FLOOR && score - rival >= 4f32.ln()).then(|| word.to_string())
 }
 
-/// The end of `s` with letters written as `a` or `A` and digits as `0`, for the log: it
-/// shows a joined or doubled word without showing what was typed.
+/// The end of `s` with letters written as `a` or `A`, digits as `0` and signs as `.`, for the
+/// log: it shows a joined or doubled word without showing what was typed.
 pub fn shape(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     chars[chars.len().saturating_sub(TAIL)..]
@@ -230,7 +230,8 @@ pub fn shape(s: &str) -> String {
             c if c.is_uppercase() => 'A',
             c if c.is_alphabetic() => 'a',
             c if c.is_numeric() => '0',
-            c => c,
+            c if c.is_whitespace() => ' ',
+            _ => '.',
         })
         .collect()
 }
@@ -547,7 +548,7 @@ mod tests {
 
     #[test]
     fn shape_hides_letters_and_digits_only() {
-        assert_eq!(shape("Previous the 2nd, ok."), "Aaaaaaaa aaa 0aa, aa.");
+        assert_eq!(shape("Previous the 2nd, ok!\n\u{1f600}"), "Aaaaaaaa aaa 0aa. aa. .");
         assert_eq!(shape(&"x".repeat(40)).len(), TAIL);
     }
 

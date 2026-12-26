@@ -23,7 +23,7 @@
 //!   state of the application being typed into; dead keys pass through with no event.
 //! - A panic inside the hook procedure is caught and treated as "pass the key through".
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
@@ -61,9 +61,10 @@ pub enum HookEvent {
     Nav,
     /// Left/Backspace inside the revert window, or Ctrl+Alt+Z.
     RevertRequested,
-    /// A text key swallowed while `SwallowState::capture` was set; the orchestrator must
-    /// replay it after its own injection. '\u{8}' is Backspace, '\n' is Enter.
-    Captured(char),
+    /// A text key swallowed while capture was on, and its number among them
+    /// ([`SwallowState::end_capture`]); the orchestrator must replay it after its own
+    /// injection. '\u{8}' is Backspace, '\n' is Enter.
+    Captured(char, u64),
     /// A mouse button went down: the caret may have moved or another field taken focus.
     Click,
     /// Non-text key we do not model (Ctrl+C etc.). Carries the virtual-key code.
@@ -78,13 +79,30 @@ pub struct SwallowState {
     /// it on the next key, which makes the fix no longer the last thing typed.
     pub revert_until_ms: AtomicU64,
     /// Bit 0: capture is on, so text keys are swallowed and reported as `Captured` and
-    /// cannot interleave with an injection in progress. The other bits count the keys and
-    /// clicks that reached the app. One word, so that starting capture and letting a key
-    /// through cannot cross.
+    /// cannot interleave with an injection in progress. Above it 31 bits that count the
+    /// captured characters, and 32 that count the keys and clicks that reached the app. One
+    /// word, so that a key cannot cross the start or the end of a capture.
     gate: AtomicU64,
-    /// Keys reported as `Captured` so far. Counted before sending, so a key still on its
-    /// way to the orchestrator shows up here first.
-    pub captured: AtomicU64,
+}
+
+const CAPTURING: u64 = 1;
+const ONE_CAPTURED: u64 = 1 << 1;
+const ONE_PASSED: u64 = 1 << 32;
+
+fn captured_in(gate: u64) -> u64 {
+    gate % ONE_PASSED / ONE_CAPTURED
+}
+
+fn passed_in(gate: u64) -> u64 {
+    gate / ONE_PASSED
+}
+
+/// What became of a text key.
+enum Taken {
+    /// It goes through to the app, with this number.
+    Passed(u64),
+    /// Swallowed; its first character has this number.
+    Captured(u64),
 }
 
 impl SwallowState {
@@ -99,37 +117,45 @@ impl SwallowState {
     /// the caret may no longer be where the orchestrator thinks.
     pub fn begin_capture(&self, seen: u64) -> bool {
         self.gate
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |g| (g >> 1 == seen).then_some(g | 1))
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |g| (passed_in(g) == seen).then_some(g | CAPTURING))
             .is_ok()
     }
-    pub fn end_capture(&self) {
-        self.gate.fetch_and(!1, Ordering::SeqCst);
+    /// Turns capture off if the captured character numbered `replayed` is the last one.
+    /// False means a key was captured after it, which has to be replayed first: the next key
+    /// goes straight to the app and would overtake it.
+    pub fn end_capture(&self, replayed: u64) -> bool {
+        self.gate
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |g| (captured_in(g) == replayed).then_some(g & !CAPTURING))
+            .is_ok()
+    }
+    /// Turns capture off in any case, and returns the number of the last captured character.
+    pub fn give_up_capture(&self) -> u64 {
+        captured_in(self.gate.fetch_and(!CAPTURING, Ordering::SeqCst))
     }
     pub fn capturing(&self) -> bool {
-        self.gate.load(Ordering::SeqCst) & 1 == 1
+        self.gate.load(Ordering::SeqCst) & CAPTURING != 0
     }
+    /// Characters captured so far.
     pub fn captured(&self) -> u64 {
-        self.captured.load(Ordering::SeqCst)
+        captured_in(self.gate.load(Ordering::SeqCst))
     }
     /// Keys and clicks that have reached the app so far.
     pub fn passed(&self) -> u64 {
-        self.gate.load(Ordering::SeqCst) >> 1
+        passed_in(self.gate.load(Ordering::SeqCst))
     }
     /// Counts one key or click that goes through to the app and returns its number.
     fn pass(&self) -> u64 {
-        (self.gate.fetch_add(2, Ordering::SeqCst) >> 1) + 1
+        passed_in(self.gate.fetch_add(ONE_PASSED, Ordering::SeqCst)) + 1
     }
-    /// Like [`Self::pass`] for a key that capture swallows: None while capture is on.
-    fn pass_unless_capturing(&self) -> Option<u64> {
-        let mut g = self.gate.load(Ordering::SeqCst);
-        loop {
-            if g & 1 == 1 {
-                return None;
-            }
-            match self.gate.compare_exchange_weak(g, g + 2, Ordering::SeqCst, Ordering::SeqCst) {
-                Ok(_) => return Some((g >> 1) + 1),
-                Err(now) => g = now,
-            }
+    /// Counts a text key of `chars` characters, which capture swallows while it is on.
+    fn take(&self, chars: usize) -> Taken {
+        let counted = |g| if g & CAPTURING != 0 { g + chars as u64 * ONE_CAPTURED } else { g + ONE_PASSED };
+        let before = self.gate.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |g| Some(counted(g)));
+        let g = before.unwrap_or_else(|g| g);
+        if g & CAPTURING != 0 {
+            Taken::Captured(captured_in(g) + 1)
+        } else {
+            Taken::Passed(passed_in(g) + 1)
         }
     }
 }
@@ -345,6 +371,8 @@ fn may_translate(ctrl: bool, alt: bool, win: bool) -> bool {
 
 /// `dwExtraInfo` tag ("CCOM") used by our own SendInput calls.
 const OWN_EXTRA_INFO: usize = 0x4343_4F4D;
+/// Tag ("CCOB") of the Ctrl that cc-inject puts back down after it typed with Ctrl let go of.
+const CTRL_BACK_EXTRA_INFO: usize = 0x4343_4F42;
 
 /// `ToUnicodeEx` wFlags bit 2: do not change the keyboard (dead-key) state (Windows 10 1607+).
 const TOUNICODE_NO_STATE_CHANGE: u32 = 0x4;
@@ -352,6 +380,15 @@ const TOUNICODE_NO_STATE_CHANGE: u32 = 0x4;
 struct HookCtx {
     tx: crossbeam_channel::Sender<Stamped>,
     swallow: Arc<SwallowState>,
+    /// The left and the right Ctrl are held, as the keyboard says. Windows' own key state
+    /// also follows what cc-inject sends.
+    ctrl_held: [Cell<bool>; 2],
+}
+
+impl HookCtx {
+    fn new(tx: crossbeam_channel::Sender<Stamped>, swallow: Arc<SwallowState>) -> HookCtx {
+        HookCtx { tx, swallow, ctrl_held: Default::default() }
+    }
 }
 
 thread_local! {
@@ -365,7 +402,7 @@ fn hook_thread(
     swallow: Arc<SwallowState>,
     ready: mpsc::Sender<Result<u32, String>>,
 ) {
-    CTX.with(|c| *c.borrow_mut() = Some(HookCtx { tx, swallow }));
+    CTX.with(|c| *c.borrow_mut() = Some(HookCtx::new(tx, swallow)));
 
     // SAFETY: straightforward Win32 calls on the current thread; `msg` outlives the loop.
     unsafe {
@@ -446,10 +483,9 @@ fn send(ctx: &HookCtx, seq: u64, ev: HookEvent) {
     let _ = ctx.tx.try_send((seq, ev));
 }
 
-/// Reports a key that capture swallowed; '\u{8}' is Backspace, '\n' is Enter.
-fn send_captured(ctx: &HookCtx, c: char) {
-    ctx.swallow.captured.fetch_add(1, Ordering::SeqCst);
-    send(ctx, ctx.swallow.passed(), HookEvent::Captured(c));
+/// Reports a character that capture swallowed; '\u{8}' is Backspace, '\n' is Enter.
+fn send_captured(ctx: &HookCtx, c: char, number: u64) {
+    send(ctx, ctx.swallow.passed(), HookEvent::Captured(c, number));
 }
 
 fn is_modifier(vk: u32) -> bool {
@@ -467,7 +503,13 @@ fn accept_injected() -> bool {
 
 /// Returns `true` when the key must be swallowed.
 fn handle_key(msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
-    if msg != WM_KEYDOWN && msg != WM_SYSKEYDOWN {
+    let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    if let Some(held) = follow_ctrl(kb, down) {
+        // Keys reach this procedure in the order they happen, so this is the place to tell
+        // whether the user let go of Ctrl before it was put back down. It would stay down.
+        return !held;
+    }
+    if !down {
         return false;
     }
     if kb.dwExtraInfo == OWN_EXTRA_INFO {
@@ -536,12 +578,12 @@ fn handle_key(msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
         };
         if let Some(buf) = text {
             let chars = &buf.chars[..buf.len];
-            return match state.pass_unless_capturing() {
-                None => {
-                    chars.iter().for_each(|&c| send_captured(ctx, c));
+            return match state.take(chars.len()) {
+                Taken::Captured(first) => {
+                    chars.iter().zip(first..).for_each(|(&c, number)| send_captured(ctx, c, number));
                     true
                 }
-                Some(seq) => {
+                Taken::Passed(seq) => {
                     chars.iter().for_each(|&c| send(ctx, seq, HookEvent::Char(c)));
                     false
                 }
@@ -554,10 +596,10 @@ fn handle_key(msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
             _ => None,
         };
         let seq = match captured {
-            Some(c) => match state.pass_unless_capturing() {
-                Some(seq) => seq,
-                None => {
-                    send_captured(ctx, c);
+            Some(c) => match state.take(1) {
+                Taken::Passed(seq) => seq,
+                Taken::Captured(number) => {
+                    send_captured(ctx, c, number);
                     return true;
                 }
             },
@@ -567,6 +609,26 @@ fn handle_key(msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
             send(ctx, seq, e);
         }
         false
+    })
+}
+
+/// Notes whether the user holds Ctrl. For the Ctrl that cc-inject puts back down, returns
+/// whether the user still does.
+fn follow_ctrl(kb: &KBDLLHOOKSTRUCT, down: bool) -> Option<bool> {
+    let side = match kb.vkCode {
+        vk::CONTROL | vk::LCONTROL => 0,
+        vk::RCONTROL => 1,
+        _ => return None,
+    };
+    CTX.with(|cell| {
+        let guard = cell.try_borrow().ok()?;
+        let held = &guard.as_ref()?.ctrl_held[side];
+        match kb.dwExtraInfo {
+            CTRL_BACK_EXTRA_INFO => return Some(held.get()),
+            OWN_EXTRA_INFO => {}
+            _ => held.set(down),
+        }
+        None
     })
 }
 
@@ -887,7 +949,7 @@ mod tests {
     fn install_ctx() -> (crossbeam_channel::Receiver<Stamped>, Arc<SwallowState>) {
         let (tx, rx) = crossbeam_channel::bounded(16);
         let swallow = Arc::new(SwallowState::default());
-        CTX.with(|c| *c.borrow_mut() = Some(HookCtx { tx, swallow: swallow.clone() }));
+        CTX.with(|c| *c.borrow_mut() = Some(HookCtx::new(tx, swallow.clone())));
         (rx, swallow)
     }
 
@@ -963,15 +1025,15 @@ mod tests {
         let (rx, swallow) = install_ctx();
         assert!(swallow.begin_capture(0));
         assert!(feed(WM_KEYDOWN, &kb(vk::BACK, 0, 0)));
-        assert_eq!(rx.try_recv(), Ok((0, E::Captured('\u{8}'))));
+        assert_eq!(rx.try_recv(), Ok((0, E::Captured('\u{8}', 1))));
         assert!(feed(WM_KEYDOWN, &packet('a')));
-        assert_eq!(rx.try_recv(), Ok((0, E::Captured('a'))));
+        assert_eq!(rx.try_recv(), Ok((0, E::Captured('a', 2))));
         assert_eq!(swallow.captured(), 2);
         assert!(!feed(WM_KEYDOWN, &kb(vk::DOWN, 0, 0)));
         assert_eq!(rx.try_recv(), Ok((1, E::Nav)));
         assert!(!feed(WM_KEYDOWN, &kb(vk::SHIFT, 0, 0)));
         assert_eq!(swallow.passed(), 1, "a modifier alone changes nothing");
-        swallow.end_capture();
+        assert!(swallow.end_capture(2));
         assert!(!feed(WM_KEYDOWN, &kb(vk::DOWN, 0, 0)));
         assert_eq!((swallow.captured(), swallow.passed()), (2, 2));
     }
@@ -981,12 +1043,78 @@ mod tests {
         let (_rx, swallow) = install_ctx();
         assert!(swallow.begin_capture(0));
         assert!(swallow.begin_capture(0), "keeping capture on");
-        swallow.end_capture();
+        assert!(swallow.end_capture(0));
         assert!(!feed(WM_KEYDOWN, &packet('t')));
         assert!(!swallow.begin_capture(0), "the t reached the app after event 0");
         assert!(!swallow.capturing());
         assert!(swallow.begin_capture(1));
         assert!(feed(WM_KEYDOWN, &packet('o')), "captured once capture is on");
+    }
+
+    #[test]
+    fn capture_stays_on_while_a_captured_key_is_not_replayed() {
+        let (rx, swallow) = install_ctx();
+        assert!(swallow.begin_capture(0));
+        let replayed = swallow.captured();
+        assert!(feed(WM_KEYDOWN, &packet('x')), "typed after the look at the count");
+        assert!(!swallow.end_capture(replayed));
+        assert!(feed(WM_KEYDOWN, &packet('y')), "y must not overtake x");
+        assert_eq!(rx.try_iter().map(|(_, e)| e).collect::<Vec<_>>(), [E::Captured('x', 1), E::Captured('y', 2)]);
+        assert!(swallow.end_capture(2));
+        assert!(!feed(WM_KEYDOWN, &packet('z')));
+    }
+
+    /// Keys typed as fast as this thread can, while another one starts and ends captures.
+    #[test]
+    fn keys_keep_their_order_across_captures() {
+        const KEYS: u64 = 300_000;
+        let state = Arc::new(SwallowState::default());
+        let app = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let typing = std::thread::spawn({
+            let (state, app) = (state.clone(), app.clone());
+            move || {
+                for key in 0..KEYS {
+                    match state.take(1) {
+                        Taken::Passed(_) => app.lock().unwrap().push(key),
+                        Taken::Captured(number) => tx.send((key, number)).unwrap(),
+                    }
+                }
+            }
+        });
+        let (mut replayed, mut captures) = (0, 0);
+        while !typing.is_finished() || state.capturing() {
+            if !state.begin_capture(state.passed()) {
+                continue;
+            }
+            captures += 1;
+            while !state.end_capture(replayed) {
+                for (key, number) in rx.try_iter() {
+                    app.lock().unwrap().push(key);
+                    replayed = number;
+                }
+            }
+        }
+        typing.join().unwrap();
+        assert!(rx.try_recv().is_err(), "a captured key was left behind");
+        assert!(app.lock().unwrap().iter().copied().eq(0..KEYS), "keys are missing or out of order");
+        assert!(captures > 100 && replayed > 100, "{captures} captures of {replayed} keys");
+    }
+
+    #[test]
+    fn ctrl_goes_back_down_only_while_the_user_holds_it() {
+        const WM_KEYUP: u32 = 0x0101;
+        let (_rx, swallow) = install_ctx();
+        let ctrl = |extra| kb(vk::LCONTROL, if extra == 0 { 0 } else { LLKHF_INJECTED.0 }, extra);
+        let back = ctrl(CTRL_BACK_EXTRA_INFO);
+        assert!(feed(WM_KEYDOWN, &back), "never held");
+        assert!(!feed(WM_KEYDOWN, &ctrl(0)));
+        assert!(!feed(WM_KEYUP, &ctrl(OWN_EXTRA_INFO)));
+        assert!(!feed(WM_KEYDOWN, &back), "our own release is not the user's");
+        assert!(feed(WM_KEYDOWN, &kb(vk::RCONTROL, LLKHF_INJECTED.0, CTRL_BACK_EXTRA_INFO)), "the other one");
+        assert!(!feed(WM_KEYUP, &ctrl(0)));
+        assert!(feed(WM_KEYDOWN, &back), "let go of meanwhile");
+        assert_eq!(swallow.passed(), 0);
     }
 
     #[test]
@@ -1033,7 +1161,7 @@ mod tests {
     fn proc_full_channel_drops_instead_of_blocking() {
         let (tx, rx) = crossbeam_channel::bounded(1);
         let swallow = Arc::new(SwallowState::default());
-        CTX.with(|c| *c.borrow_mut() = Some(HookCtx { tx, swallow: swallow.clone() }));
+        CTX.with(|c| *c.borrow_mut() = Some(HookCtx::new(tx, swallow.clone())));
         let k = kb(vk::RETURN, 0, 0);
         for _ in 0..5 {
             assert!(!feed(WM_KEYDOWN, &k));

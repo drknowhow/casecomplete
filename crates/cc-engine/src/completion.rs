@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -105,14 +105,10 @@ impl CompletionClient {
             r = self.http.post(&url).json(&body).send() => r.with_context(|| format!("POST {url}"))?,
         };
 
+        // No error here quotes the server: errors are logged, and it may repeat the prompt.
         let status = resp.status();
         if !status.is_success() {
-            let text = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Ok(acc.finish()),
-                t = resp.text() => t.unwrap_or_default(),
-            };
-            bail!("llama-server returned HTTP {status}: {}", text.chars().take(300).collect::<String>());
+            bail!("llama-server returned HTTP {status}");
         }
 
         let mut stream = resp.bytes_stream();
@@ -149,7 +145,20 @@ impl CompletionClient {
 
     /// The `n` likeliest tokens to follow `prompt`, as (token text, log probability),
     /// likeliest first. One short request that generates a single token.
+    /// A reply without any is an error.
     pub async fn next_tokens(&self, prompt: &str, n: u32) -> anyhow::Result<Vec<(String, f32)>> {
+        let top = top_tokens(&self.one_token(prompt, n).await?);
+        anyhow::ensure!(!top.is_empty(), "the reply holds no token");
+        Ok(top)
+    }
+
+    /// Whether the model generates a token when asked for one.
+    pub async fn works(&self) -> bool {
+        let reply = self.one_token("The", 1).await;
+        reply.is_ok_and(|v| !top_tokens(&v).is_empty() || v.get("content").and_then(Value::as_str).is_some_and(|t| !t.is_empty()))
+    }
+
+    async fn one_token(&self, prompt: &str, n: u32) -> anyhow::Result<Value> {
         let url = format!("{}/completion", self.base_url);
         let body = json!({
             "prompt": prompt,
@@ -164,8 +173,7 @@ impl CompletionClient {
         if !status.is_success() {
             bail!("llama-server returned HTTP {status}");
         }
-        let v: Value = resp.json().await.context("reading next-token probabilities")?;
-        Ok(top_tokens(&v))
+        resp.json().await.context("reading next-token probabilities")
     }
 }
 
@@ -260,8 +268,8 @@ fn parse_sse_line(line: &str) -> Result<Option<SseEvent>> {
     let line = line.trim_end_matches('\r');
     let payload = if let Some(p) = line.strip_prefix("data:") {
         p.trim_start()
-    } else if let Some(p) = line.strip_prefix("error:") {
-        bail!("llama-server error: {}", p.trim());
+    } else if line.starts_with("error:") {
+        bail!("llama-server reported an error");
     } else {
         return Ok(None);
     };
@@ -276,8 +284,8 @@ fn parse_sse_line(line: &str) -> Result<Option<SseEvent>> {
         }
     };
     if let Some(err) = v.get("error") {
-        let msg = err.get("message").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| err.to_string());
-        return Err(anyhow!("llama-server error: {msg}"));
+        let code = err.get("code").and_then(Value::as_i64).map(|c| format!(" {c}")).unwrap_or_default();
+        bail!("llama-server reported error{code}");
     }
 
     let timing = |key: &str| v.pointer(&format!("/timings/{key}")).and_then(Value::as_f64).map(|x| x as f32);
@@ -532,11 +540,12 @@ mod tests {
     }
 
     #[test]
-    fn error_events_are_errors() {
-        let err = parse_sse_line(r#"data: {"error":{"code":500,"message":"slot busy","type":"server_error"}}"#)
+    fn error_events_are_errors_that_do_not_quote_the_server() {
+        let err = parse_sse_line(r#"data: {"error":{"code":500,"message":"cannot read hunter2","type":"server_error"}}"#)
             .unwrap_err();
-        assert!(err.to_string().contains("slot busy"), "{err}");
-        assert!(parse_sse_line("error: {\"message\":\"boom\"}").is_err());
+        assert_eq!(format!("{err:#}"), "llama-server reported error 500");
+        let err = parse_sse_line("error: {\"message\":\"cannot read hunter2\"}").unwrap_err();
+        assert_eq!(format!("{err:#}"), "llama-server reported an error");
     }
 
     #[test]
@@ -793,7 +802,7 @@ mod tests {
         tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             read_request(&mut sock).await;
-            let body = r#"{"error":{"message":"model busy"}}"#;
+            let body = r#"{"error":{"message":"cannot read hunter2"}}"#;
             let resp = format!(
                 "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -804,7 +813,6 @@ mod tests {
             .complete("x", 4, CancellationToken::new(), |_| {})
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("503"), "{err}");
-        assert!(err.to_string().contains("model busy"), "{err}");
+        assert_eq!(format!("{err:#}"), "llama-server returned HTTP 503 Service Unavailable");
     }
 }

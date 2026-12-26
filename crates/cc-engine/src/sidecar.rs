@@ -7,6 +7,7 @@ use std::net::{Ipv4Addr, TcpListener};
 #[cfg(windows)]
 use std::os::windows::{io::AsRawHandle, process::CommandExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -74,7 +75,33 @@ impl std::fmt::Display for ArgsRejected {
 
 impl std::error::Error for ArgsRejected {}
 
-type LogTail = Arc<Mutex<VecDeque<String>>>;
+/// What the server has printed while starting.
+#[derive(Default)]
+struct Output {
+    tail: Mutex<VecDeque<String>>,
+    /// The server answers, so prompts reach it and may be in what it prints: that is read and
+    /// thrown away.
+    started: AtomicBool,
+}
+
+impl Output {
+    fn add(&self, stream: &str, text: String) {
+        if self.started.load(Ordering::SeqCst) {
+            return;
+        }
+        log::debug!(target: "llama-server", "[{stream}] {text}");
+        let mut tail = self.tail.lock().unwrap_or_else(|e| e.into_inner());
+        if tail.len() >= TAIL_LINES {
+            tail.pop_front();
+        }
+        tail.push_back(text);
+    }
+
+    fn tail(&self) -> String {
+        let tail = self.tail.lock().unwrap_or_else(|e| e.into_inner());
+        tail.iter().map(String::as_str).collect::<Vec<_>>().join("\n")
+    }
+}
 
 fn server_args(assets: &Assets, port: u16, full: bool) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
@@ -105,26 +132,15 @@ fn looks_like_bad_args(tail: &str) -> bool {
 
 /// Reads one of the server's output pipes for as long as the server lives. On a thread of its
 /// own: a pipe nobody reads fills up, and llama-server then stops in the middle of a request.
-fn pump_lines(reader: impl Read + Send + 'static, stream: &'static str, tail: LogTail) -> std::io::Result<JoinHandle<()>> {
+fn pump_lines(reader: impl Read + Send + 'static, stream: &'static str, output: Arc<Output>) -> std::io::Result<JoinHandle<()>> {
     std::thread::Builder::new().name(format!("cc-llama-{stream}")).spawn(move || {
         let mut reader = BufReader::new(reader);
         let mut line = Vec::new();
         while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-            let text = String::from_utf8_lossy(&line).trim_end().to_string();
+            output.add(stream, String::from_utf8_lossy(&line).trim_end().to_string());
             line.clear();
-            log::debug!(target: "llama-server", "[{stream}] {text}");
-            let mut t = tail.lock().unwrap_or_else(|e| e.into_inner());
-            if t.len() >= TAIL_LINES {
-                t.pop_front();
-            }
-            t.push_back(text);
         }
     })
-}
-
-fn tail_text(tail: &LogTail) -> String {
-    let t = tail.lock().unwrap_or_else(|e| e.into_inner());
-    t.iter().map(String::as_str).collect::<Vec<_>>().join("\n")
 }
 
 impl Sidecar {
@@ -132,7 +148,7 @@ impl Sidecar {
     /// -np 1 --cache-prompt` and wait (up to 60 s) for `GET /health` to return 200.
     ///
     /// If the build rejects `-np` / `--cache-prompt` the server is restarted once without
-    /// them. stdout/stderr are forwarded to `log::debug!` (target `llama-server`).
+    /// them. What it prints until it answers goes to `log::debug!` (target `llama-server`).
     pub async fn start(assets: &Assets, port: u16) -> anyhow::Result<Sidecar> {
         // A stale server on this port would answer /health and mask our own startup failure.
         TcpListener::bind((Ipv4Addr::LOCALHOST, port))
@@ -171,13 +187,13 @@ impl Sidecar {
             server._job = Some(job::kill_on_close(raw).context("assigning llama-server to a job object")?);
         }
 
-        let tail: LogTail = Arc::default();
+        let output: Arc<Output> = Arc::default();
         let mut pumps = Vec::new();
         if let Some(out) = server.child.stdout.take() {
-            pumps.push(pump_lines(out, "stdout", tail.clone()).context("reading llama-server's output")?);
+            pumps.push(pump_lines(out, "stdout", output.clone()).context("reading llama-server's output")?);
         }
         if let Some(err) = server.child.stderr.take() {
-            pumps.push(pump_lines(err, "stderr", tail.clone()).context("reading llama-server's output")?);
+            pumps.push(pump_lines(err, "stderr", output.clone()).context("reading llama-server's output")?);
         }
 
         let health_url = format!("{}/health", server.base_url);
@@ -197,7 +213,7 @@ impl Sidecar {
                 while !pumps.iter().all(JoinHandle::is_finished) && Instant::now() < read_by {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-                let tail = tail_text(&tail);
+                let tail = output.tail();
                 if looks_like_bad_args(&tail) {
                     return Err(ArgsRejected(tail).into());
                 }
@@ -212,11 +228,12 @@ impl Sidecar {
                 bail!(
                     "llama-server did not become healthy within {}s:\n{}",
                     HEALTH_TIMEOUT.as_secs(),
-                    tail_text(&tail)
+                    output.tail()
                 );
             }
             tokio::time::sleep(HEALTH_INTERVAL).await;
         }
+        output.started.store(true, Ordering::SeqCst);
         log::debug!("llama-server healthy at {}", server.base_url);
         Ok(server)
     }
@@ -250,6 +267,15 @@ mod tests {
         assert!(looks_like_bad_args("error: invalid argument: --cache-prompt"));
         assert!(looks_like_bad_args("Unknown argument: -np"));
         assert!(!looks_like_bad_args("failed to load model"));
+    }
+
+    #[test]
+    fn what_a_started_server_prints_is_not_kept() {
+        let output = Output::default();
+        output.add("stderr", "loading".into());
+        output.started.store(true, Ordering::SeqCst);
+        output.add("stderr", "prompt: hunter2".into());
+        assert_eq!(output.tail(), "loading");
     }
 
     #[test]

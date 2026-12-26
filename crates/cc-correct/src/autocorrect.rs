@@ -133,6 +133,7 @@ mod tests {
         assert_eq!(list.lookup("tst").as_deref(), Some("test"));
         assert_eq!(list.lookup("ths").as_deref(), Some("this"));
         assert_eq!(list.lookup("hello"), None);
+        assert_eq!(list.lookup("wether"), None, "whether or weather: the list cannot know");
     }
 
     #[test]
