@@ -432,6 +432,8 @@ impl App {
     }
 
     fn cancel_ghost(&mut self) {
+        // First, so that no Tab is swallowed for a suggestion that is on its way out.
+        self.swallow.set_ghost_visible(false);
         if let Some(id) = self.pending_completion_event.take() {
             self.outcome(id, Outcome::Ignored);
         }
@@ -443,7 +445,6 @@ impl App {
         }
         self.ghost.clear();
         self.ghost_visible = false;
-        self.swallow.set_ghost_visible(false);
         self.cancel.cancel();
         self.cancel = CancellationToken::new();
         // Tokens already on their way belong to the cancelled completion.
@@ -486,11 +487,11 @@ impl App {
     /// Another window came to the front, or another field took the focus: the suggestion on
     /// show and the undo of the last fix belong to the one before.
     fn leave_field(&mut self) {
+        self.swallow.set_revert_until(0);
+        self.last_fix = None;
         self.hides = "window";
         self.cancel_ghost();
         self.hides = "other";
-        self.last_fix = None;
-        self.swallow.set_revert_until(0);
         if let Some(w) = &mut self.fix_watch {
             w.leave();
         }
@@ -548,13 +549,14 @@ impl App {
                 }
                 if fi.hwnd != self.last_hwnd || fi.window != self.last_window {
                     log::info!("focus: {} editable={} password={}", fi.exe, fi.is_editable, fi.is_password);
-                    self.last_exe = fi.exe.clone();
-                    self.last_hwnd = fi.hwnd;
-                    self.last_window = fi.window;
-                    self.swallow.set_window(fi.window);
                     // A different window means the shadow buffer describes the wrong field.
                     self.leave_field();
                     self.forget_text();
+                    // Only now: the hook goes by the window for what `leave_field` turned off.
+                    self.swallow.set_window(fi.window);
+                    self.last_window = fi.window;
+                    self.last_hwnd = fi.hwnd;
+                    self.last_exe = fi.exe.clone();
                 } else if fi.element != 0 && self.last_element != 0 && fi.element != self.last_element {
                     // Another input of the same window, such as the next field of a web form.
                     self.leave_field();
