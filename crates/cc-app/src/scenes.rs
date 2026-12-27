@@ -254,14 +254,18 @@ impl Desk for Sim {
     fn alt_or_win_held(&self) -> bool {
         false
     }
-    fn retype<'t>(&self, delete: usize, text: &str, go_on: GoOn<'_, 't>) -> Result<bool> {
-        let Some(turn) = go_on() else { return Ok(false) };
-        self.send(turn, || {
-            (0..delete).for_each(|_| self.reach_app(Plain(BACK)));
-            text.chars().for_each(|c| self.reach_app(Char(c)));
-        });
-        self.happens(When::Typed);
-        Ok(true)
+    fn retype<'t>(&self, delete: usize, text: &str, go_on: GoOn<'_, 't>) -> Result<Option<usize>> {
+        let mut deleted = 0;
+        for (backspaces, piece) in cc_inject::edit_pieces(delete, text) {
+            let Some(turn) = go_on() else { return Ok(Some(deleted)) };
+            self.send(turn, || {
+                (0..backspaces).for_each(|_| self.reach_app(Plain(BACK)));
+                piece.chars().for_each(|c| self.reach_app(Char(c)));
+            });
+            deleted += backspaces;
+            self.happens(When::Typed);
+        }
+        Ok(None)
     }
     fn backspace<'t>(&self, n: usize, gap: Duration, go_on: GoOn<'_, 't>) -> Result<usize> {
         for done in 0..n {
@@ -364,11 +368,11 @@ impl Drop for TempDir {
 fn scene(fields: Vec<Field>) -> Scene {
     let dir = TempDir::new();
     let (tx, keys) = unbounded();
-    let swallow = Arc::new(SwallowState::default());
+    let swallow = Arc::new(SwallowState::with_keys(|_| true));
     let sim = Rc::new_cyclic(|sim: &std::rc::Weak<Sim>| Sim {
         router: Router::new(tx, swallow.clone(), {
             let sim = sim.clone();
-            move |keys: &str, _| sim.upgrade().unwrap().give_back(keys)
+            move |keys: &str, _, _| sim.upgrade().unwrap().give_back(keys)
         }, std::thread::yield_now),
         now: Cell::new(*START + Duration::from_secs(5)),
         fields: RefCell::new(fields),
@@ -562,6 +566,27 @@ fn a_window_that_comes_to_the_front_during_a_slow_fix_stops_it() {
         s.wait(500);
         assert_eq!(s.sim.text(1), "dear thhe ", "after {keys_in} keys");
     }
+}
+
+#[test]
+fn a_click_during_a_long_fix_does_not_get_the_rest_of_it() {
+    let long = "with kind regards from all of us here at the office in the old town";
+    let mut ends = std::collections::BTreeSet::new();
+    for pieces_in in 0..8 {
+        let mut s = scene(vec![field(1, 1, "code.exe"), field(1, 2, "code.exe")]);
+        s.app.auto.add("wkrg", long);
+        s.types("so wkrg");
+        (0..pieces_in).for_each(|_| s.meanwhile(When::Typed, |_| {}));
+        s.meanwhile(When::Typed, |sim| sim.click(1));
+        s.types(" ");
+        s.wait(500);
+        let text = s.sim.text(0);
+        let typed = text.strip_prefix("so ").unwrap();
+        assert!(format!("{long} ").starts_with(typed) && typed.ends_with(' '), "after {pieces_in} pieces: {text:?}");
+        assert_eq!(s.sim.text(1), "", "after {pieces_in} pieces");
+        ends.insert(typed.len());
+    }
+    assert!(ends.len() > 3, "{ends:?}");
 }
 
 #[test]

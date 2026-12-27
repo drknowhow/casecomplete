@@ -1405,8 +1405,7 @@ impl App {
     fn type_edit<'t>(&self, del: usize, typed: &str, steady: desk::GoOn<'_, 't>) -> anyhow::Result<Option<usize>> {
         let mode = fix_inject_mode();
         if mode == "keys" && self.key_gap().is_zero() {
-            // In one piece, so nothing can come between.
-            return Ok(if self.desk.retype(del, typed, steady)? { None } else { Some(0) });
+            return self.desk.retype(del, typed, steady);
         }
         let gap = Duration::from_millis(fix_key_gap_ms());
         let deleted = self.desk.backspace(del, if mode == "fast" { Duration::ZERO } else { gap }, steady)?;
@@ -2366,11 +2365,12 @@ fn start() -> anyhow::Result<()> {
 
 /// Types held keys on the hook thread, when the main loop cannot in time, as long as `window`
 /// is in front.
-fn give_back(keys: &str, window: isize) {
+fn give_back(keys: &str, window: isize, time: Duration) {
     let there = || (cc_context::foreground() == window).then_some(());
-    // With a gap for apps that lose keys in a burst, but a tenth of a second in all: Windows
-    // does not wait longer than 300 ms for the hook.
-    let gap = Duration::from_millis(fix_key_gap_ms().min(100 / keys.chars().count().max(1) as u64));
+    // With a gap for apps that lose keys in a burst, as far as there is time for it. A key
+    // itself takes some 4 ms.
+    let each = time / keys.chars().count().max(1) as u32;
+    let gap = each.saturating_sub(Duration::from_millis(4)).min(Duration::from_millis(fix_key_gap_ms()));
     for c in keys.chars() {
         let sent = match c {
             '\u{8}' => cc_inject::backspace_slow(1, gap, there).map(|n| n == 1),

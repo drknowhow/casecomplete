@@ -28,8 +28,8 @@ pub const INJECT_TAG: usize = 0x4343_4F4D; // "CCOM"
 /// let go of the key meanwhile.
 pub const CTRL_BACK_TAG: usize = 0x4343_4F42; // "CCOB"
 
-/// Marks in `dwExtraInfo` the keys that [`Turn::sends`] was told of.
-pub const TURN_BIT: usize = 1 << 32;
+/// Above the tag, `dwExtraInfo` has room for a number that [`Turn::sends`] may give each record.
+pub const NUMBER_SHIFT: u32 = 32;
 
 /// What a caller's `go_on` gives for the time that keys go in.
 pub trait Turn {
@@ -91,6 +91,8 @@ pub fn type_text_keys<G: Turn>(text: &str, gap: std::time::Duration, go_on: impl
 /// about each event, one after the other, so a character takes 2 ms and more. The rest of the
 /// piece has to go in ahead of a click of the user, which Windows does not let wait for long.
 const PIECE: usize = 16;
+/// No piece has more characters than this, even if that cuts a word.
+const LONGEST: usize = 2 * PIECE;
 
 /// Cuts `text` after spaces into pieces of at most `PIECE` characters, longer words apart.
 pub fn pieces(text: &str) -> Vec<&str> {
@@ -105,7 +107,27 @@ pub fn pieces(text: &str) -> Vec<&str> {
     if to > from {
         pieces.push(&text[from..]);
     }
-    pieces
+    pieces.into_iter().flat_map(|piece| parts(piece, LONGEST)).collect()
+}
+
+/// `text` in parts of `max` characters.
+fn parts(text: &str, max: usize) -> Vec<&str> {
+    let mut cuts: Vec<usize> = text.char_indices().map(|(at, _)| at).step_by(max).collect();
+    cuts.push(text.len());
+    cuts.windows(2).map(|cut| &text[cut[0]..cut[1]]).collect()
+}
+
+/// How `n` Backspaces and `text` after them go in: all at once unless that is long. Each piece
+/// is some Backspaces and some text.
+pub fn edit_pieces(n: usize, text: &str) -> Vec<(usize, &str)> {
+    if n + text.chars().count() <= 2 * LONGEST {
+        return vec![(n, text)];
+    }
+    let mut texts = pieces(text).into_iter();
+    let mut edit = vec![(LONGEST, ""); n.saturating_sub(1) / LONGEST];
+    edit.push((n - edit.len() * LONGEST, texts.next().unwrap_or_default()));
+    edit.extend(texts.map(|text| (0, text)));
+    edit
 }
 
 /// What of `text` goes in at once: a piece, or one character when there is to be a `gap`.
@@ -113,12 +135,17 @@ fn bursts(text: &str, gap: std::time::Duration) -> Vec<&str> {
     if gap.is_zero() { pieces(text) } else { text.split_inclusive(|_| true).collect() }
 }
 
-/// Deletes `n` characters before the caret and types `text`, as real key presses in one piece:
-/// neither a key nor a click of the user can come in between. `go_on` is asked right before.
-/// False when it said no.
-pub fn retype<G: Turn>(n: usize, text: &str, go_on: impl Fn() -> Option<G>) -> anyhow::Result<bool> {
-    let records = |text: &str| [backspace_inputs(n), text_inputs(text)].concat();
-    send_while(vec![text], std::time::Duration::ZERO, go_on, records)
+/// Deletes `n` characters before the caret and types `text`, as real key presses, in the pieces
+/// of [`edit_pieces`]. `go_on` is asked right before each. None when all of it went in, else
+/// after how many Backspaces it was stopped, 0 being before anything changed.
+pub fn retype<G: Turn>(n: usize, text: &str, go_on: impl Fn() -> Option<G>) -> anyhow::Result<Option<usize>> {
+    let mut deleted = 0;
+    for (backspaces, piece) in edit_pieces(n, text) {
+        let Some(turn) = go_on() else { return Ok(Some(deleted)) };
+        send_as_text([backspace_inputs(backspaces), text_inputs(piece)].concat(), &turn)?;
+        deleted += backspaces;
+    }
+    Ok(None)
 }
 
 /// Sends the `records` of each of `bursts` one after the other, with `gap` between them. They
@@ -272,8 +299,11 @@ pub fn paste_text<G: Turn>(text: &str, go_on: impl Fn() -> Option<G>) -> anyhow:
     clipboard::set_text(text)?;
     let turn = go_on();
     let go = turn.is_some();
-    let pressed = if go { press(VK_V.0, true, false, false) } else { Ok(()) };
-    drop(turn);
+    let pressed = turn.map_or(Ok(()), |turn| {
+        let mut paste = press_inputs(VK_V.0, true, false, false);
+        turn.sends(&mut paste);
+        send_batch(&paste)
+    });
     if go && pressed.is_ok() {
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
@@ -374,7 +404,7 @@ fn send(inputs: &[INPUT]) -> Result<()> {
     inputs.chunks(MAX_BATCH).try_for_each(send_batch)
 }
 
-/// Sends `records`, 64 at most, in one call.
+/// Sends `batch` in one call.
 pub fn send_batch(batch: &[INPUT]) -> Result<()> {
     if batch.is_empty() {
         return Ok(());
@@ -612,9 +642,35 @@ mod tests {
             ("brown fox jumps over the lazy dog", &["brown fox jumps ", "over the lazy ", "dog"]),
             ("überraschungsvolle Wörter  hier", &["überraschungsvolle ", "Wörter  hier"]),
             (" incomprehensibilities", &[" ", "incomprehensibilities"]),
+            ("https://example.org/über/a/long/address x", &["https://example.org/über/a/long/", "address ", "x"]),
         ] {
             assert_eq!(pieces(text), cut);
         }
+    }
+
+    #[test]
+    fn only_a_long_edit_is_cut() {
+        let word = "incomprehensibilities, ";
+        assert_eq!(edit_pieces(23, word), [(23, word)]);
+        assert_eq!(edit_pieces(0, ""), [(0, "")]);
+        let text = "with kind regards from all of us here at the office in the old town";
+        let texts = pieces(text);
+        assert_eq!(edit_pieces(4, text)[..2], [(4, texts[0]), (0, texts[1])]);
+        assert_eq!(edit_pieces(70, "wkr "), [(32, ""), (32, ""), (6, "wkr ")]);
+        assert_eq!(edit_pieces(96, ""), [(32, ""), (32, ""), (32, "")]);
+        for (n, text) in [(4, text), (64, "x"), (65, ""), (200, text), (0, text)] {
+            let edit = edit_pieces(n, text);
+            assert_eq!(edit.iter().map(|(n, _)| n).sum::<usize>(), n);
+            assert_eq!(edit.iter().map(|(_, text)| *text).collect::<String>(), text);
+            assert!(edit.iter().all(|(n, text)| n + text.chars().count() <= 2 * LONGEST), "{edit:?}");
+        }
+    }
+
+    #[test]
+    fn an_edit_that_is_stopped_says_how_far_it_came() {
+        // Nothing reaches the desktop the test runs on.
+        assert_eq!(retype(3, "the", || None::<()>).unwrap(), Some(0));
+        assert_eq!(retype(0, "", || Some(())).unwrap(), None);
     }
 
     #[test]
