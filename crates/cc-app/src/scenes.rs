@@ -47,6 +47,8 @@ struct Field {
     behind: Option<&'static str>,
     /// It gives its text and its caret.
     readable: bool,
+    /// But never a space at its end.
+    hides_spaces: bool,
     caret_known: bool,
     password: bool,
     /// Shortcuts that reached it.
@@ -61,6 +63,7 @@ fn field(window: isize, element: u64, exe: &'static str) -> Field {
         text: String::new(),
         behind: Some(""),
         readable: true,
+        hides_spaces: false,
         caret_known: true,
         password: false,
         shortcuts: Vec::new(),
@@ -295,7 +298,10 @@ impl Desk for Sim {
         self.happens(When::Read);
         let field = self.look();
         let len = field.text.chars().count().saturating_sub(self.lag.get());
-        field.readable.then(|| field.text.chars().take(len).skip(len.saturating_sub(max_chars)).collect())
+        let text: String = field.text.chars().take(len).collect();
+        let text = if field.hides_spaces { text.trim_end() } else { &text };
+        let from = text.chars().count().saturating_sub(max_chars);
+        field.readable.then(|| text.chars().skip(from).collect())
     }
     fn text_after_caret(&self, max_chars: usize) -> Option<String> {
         let field = self.look();
@@ -1338,18 +1344,96 @@ fn a_word_waits_until_the_field_shows_the_last_key() {
     s.wait(40);
     assert_eq!((s.ghost().as_deref(), s.sim.drawn_x.get()), (Some("brown"), 101));
     assert!(s.app.shadow.text().ends_with("quick "), "the space is not lost");
-    // One that never gives a space at its end.
-    s.types("red");
-    s.sim.lag.set(1);
+}
+
+#[test]
+fn a_field_that_hides_its_last_space_is_known_after_a_word() {
+    let mut s = scene(vec![Field { hides_spaces: true, ..editor() }]);
     s.expects(&[(" brown", 0.8)]);
-    s.sim.press(Char(' '));
-    s.wait(200);
+    s.types("the ");
+    s.wait(300);
+    assert_eq!(s.ghost(), None, "the page may have taken it out");
+    assert_eq!(s.app.shadow.text(), "the ", "or not");
+    s.types("quick");
+    for word in 1..=2 {
+        s.press(Char(' '));
+        assert_eq!(s.ghost().as_deref(), Some("brown"), "{word}: it was there");
+        let begun = s.sim.now();
+        s.sim.press(Plain(TAB));
+        s.turn();
+        assert_eq!(s.sim.now(), begun, "{word}: nothing to wait for");
+        s.wait(200);
+    }
+    assert_eq!(s.sim.text(0), "the quick brown brown");
+    // The page takes the space out before the next letter comes.
+    let mut s = scene(vec![editor()]);
+    s.expects(&[(" brown", 0.8)]);
+    for word in ["the ", "quick "] {
+        s.types(word.trim_end());
+        s.sim.press(Char(' '));
+        s.sim.fields.borrow_mut()[0].text.pop();
+        s.wait(300);
+        assert_eq!(s.ghost(), None);
+    }
+    assert_eq!(s.sim.text(0), "thequick");
+}
+
+#[test]
+fn what_the_page_does_while_a_word_is_looked_for_or_on_show_counts() {
+    // It adds a space behind the letter.
+    let mut s = with_a_word();
+    s.types("b");
+    s.sim.fields.borrow_mut()[0].text.push(' ');
+    s.press(Plain(TAB));
+    assert_eq!(s.sim.text(0), "the quick b ");
+    // It takes out the space that the user typed along.
+    let mut s = scene(vec![editor()]);
+    s.sim.knows.set("see the quick brown fox");
+    s.types("see the ");
+    s.press(Plain(TAB));
+    s.wait(300);
+    s.types(" ");
     assert_eq!(s.ghost().as_deref(), Some("brown"));
-    assert!(s.app.shadow.text().ends_with("red "));
-    let begun = s.sim.now();
-    s.sim.press(Plain(TAB));
-    s.turn();
-    assert_eq!((s.sim.text(0).as_str(), s.sim.now()), ("the quick red brown", begun), "that is known by now");
+    s.sim.fields.borrow_mut()[0].text.pop();
+    s.press(Plain(TAB));
+    s.wait(300);
+    assert_eq!(s.sim.text(0), "see the quick");
+    // It puts text behind the caret.
+    let mut s = with_a_word();
+    s.sim.fields.borrow_mut()[0].behind = Some("fox");
+    s.press(Plain(TAB));
+    s.wait(300);
+    assert_eq!((s.sim.text(0).as_str(), s.ghost()), ("the quick ", None));
+    // It changes the text while the model takes its time.
+    let mut s = scene(vec![editor()]);
+    s.sim.slow.set(true);
+    s.types("the quick ");
+    s.sim.fields.borrow_mut()[0].text = "the slow ".into();
+    s.wait(100);
+    s.expects(&[(" brown", 0.8)]);
+    for _ in 0..30 {
+        s.turn();
+        assert_eq!(s.ghost(), None);
+    }
+}
+
+#[test]
+fn a_secret_is_seen_when_its_label_is_cut_off() {
+    let words = |n: usize| "a ".repeat(n);
+    // The text that is sent begins behind the label. The user has typed all of it.
+    let mut s = scene(vec![editor()]);
+    s.app.auto_level = None;
+    s.types(&format!("{}password: zexample {}ok ", words(200), words(391)));
+    assert!(s.sim.questions.borrow().len() > 100 && s.asked_about("example").is_empty());
+    // The text was there before, and its beginning is not read.
+    let mut asked = 0;
+    for n in 440..520 {
+        let mut s = scene(vec![Field { text: format!("{}password: zexample {}", words(200), words(n)), ..editor() }]);
+        s.types("ok ");
+        assert!(s.asked_about("example").is_empty(), "{n}");
+        asked += s.sim.questions.borrow().len();
+    }
+    assert!(asked > 10, "{asked}: once it is far enough away");
 }
 
 #[test]
@@ -1372,6 +1456,8 @@ fn a_word_does_not_wait_for_shift_or_vanish_after_a_click() {
     s.press(Char('t'));
     s.wait(400);
     assert_eq!(s.ghost().as_deref(), Some("omorrow"), "the field is read once more after a click");
+    s.types("x");
+    assert_eq!(s.counts(), [1, 0, 0, 0, 1], "and not offered before that");
 }
 
 #[test]
@@ -1611,6 +1697,27 @@ fn a_tab_before_the_app_hears_of_the_letter_is_for_what_is_left() {
     assert_eq!(s.ghost().as_deref(), Some("brown"), "the next picture is still on its way");
     s.press(Plain(TAB));
     assert_eq!(s.sim.text(0), "the quick brown");
+}
+
+#[test]
+fn two_keys_at_once_do_not_both_count_for_one_word() {
+    // The sentence takes the place of the word, so there is nothing yet for Tab to take.
+    let mut s = with_a_word();
+    s.sim.press(CtrlAlt(RIGHT));
+    s.sim.press(Plain(TAB));
+    s.wait(300);
+    assert_eq!((s.sim.text(0).as_str(), s.sim.requests.borrow().len()), ("the quick \t", 0));
+    // And an undo changes the text that the word was for.
+    let mut s = scene(vec![editor()]);
+    s.expects(&[(" brown", 0.8)]);
+    s.types("so thhe ");
+    s.wait(500);
+    assert_eq!((s.sim.text(0).as_str(), s.ghost().as_deref()), ("so the ", Some("brown")));
+    s.sim.press(Plain(BACK));
+    s.sim.press(Plain(TAB));
+    s.wait(500);
+    assert!(s.sim.text(0).ends_with('\t'), "{:?}", s.sim.text(0));
+    assert!(!s.app.swallow.capturing());
 }
 
 #[test]
@@ -1897,6 +2004,41 @@ fn the_sentence_key_is_the_apps_where_there_is_no_sentence() {
     let mut s = scene(vec![editor()]);
     s.press(key);
     assert_eq!(s.sim.fields.borrow()[0].shortcuts, [key], "no text");
+    // A message was sent, or the only letter deleted.
+    let mut s = scene(vec![field(1, 1, "chat.exe")]);
+    s.types("hello world\n");
+    s.sim.fields.borrow_mut()[0].text.clear();
+    for _ in 0..30 {
+        s.sim.press(key);
+        s.turn();
+    }
+    assert_eq!(s.sim.fields.borrow()[0].shortcuts.len(), 30, "the message is gone");
+    assert!(s.sim.requests.borrow().is_empty());
+    let mut s = scene(vec![editor()]);
+    s.types("h");
+    s.sim.press(Plain(BACK));
+    s.sim.press(key);
+    s.wait(300);
+    assert_eq!((s.sim.fields.borrow()[0].shortcuts.len(), s.sim.requests.borrow().len()), (1, 0), "deleted");
+    // The page empties the field by itself, which shows only when the key has been taken.
+    let mut s = scene(vec![editor()]);
+    s.types("hello ");
+    s.sim.fields.borrow_mut()[0].text.clear();
+    s.press(key);
+    s.wait(400);
+    assert_eq!((s.sim.requests.borrow().len(), s.app.pending, s.app.wants_sentence), (0, false, false));
+    // A new line in an editor is a place to go on from, once it has been looked at.
+    let mut s = scene(vec![editor()]);
+    s.types("hello world\n");
+    s.press(key);
+    s.wait(300);
+    s.press(key);
+    assert_eq!((s.sim.fields.borrow()[0].shortcuts.len(), s.sim.requests.borrow().len()), (1, 1));
+    // Other text on the line.
+    let mut s = scene(vec![Field { behind: Some(" fox"), ..editor() }]);
+    s.types("the quick ");
+    s.press(key);
+    assert_eq!((s.sim.fields.borrow()[0].shortcuts.len(), s.sim.requests.borrow().len()), (1, 0), "text behind");
     // From the click on, and not only when the app has looked.
     for there in [Field { password: true, ..field(1, 2, "code.exe") }, Field { text: "so ".into(), ..field(1, 2, "code.exe") }] {
         let password = there.password;

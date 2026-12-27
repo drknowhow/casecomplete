@@ -293,6 +293,8 @@ pub enum Tail {
     Same,
     /// All but spaces at the end, which some fields never give.
     SpacesDue,
+    /// The field has a space or a new line at its end where the shadow ends with a word.
+    SpaceAdded,
     /// The field is the shadow without its last few characters: UIA has not caught up.
     Behind,
     /// Something changed the text without the shadow seeing it.
@@ -302,8 +304,11 @@ pub enum Tail {
 /// `all`: the shadow holds all of the field's text before the caret, and not just its end.
 pub fn compare(field: &str, shadow: &str, all: bool) -> Tail {
     if if all { comparable(field) == comparable(shadow) } else { same_tail(field, shadow) } {
-        let due = spaces_at_end(field) < spaces_at_end(shadow);
-        return if due { Tail::SpacesDue } else { Tail::Same };
+        return match (spaces_at_end(field), spaces_at_end(shadow)) {
+            (there, typed) if there < typed => Tail::SpacesDue,
+            (1.., 0) if !shadow.is_empty() => Tail::SpaceAdded,
+            _ => Tail::Same,
+        };
     }
     let chars: Vec<char> = shadow.chars().collect();
     for k in 1..=LAG.min(chars.len()) {
@@ -590,6 +595,8 @@ mod tests {
         assert_eq!(compare("", "ab"), Tail::Different, "as after a chat message was sent");
         assert_eq!(compare("the quick", "the quick "), Tail::SpacesDue);
         assert_eq!(compare("the quick  ", "the quick "), Tail::Same);
+        assert_eq!(compare("the quick ", "the quick"), Tail::SpaceAdded);
+        assert_eq!(compare("anything ", ""), Tail::Same);
         assert_eq!(compare("the qui", "the quick "), Tail::Behind);
     }
 
