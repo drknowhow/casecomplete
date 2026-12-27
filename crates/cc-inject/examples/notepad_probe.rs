@@ -5,12 +5,13 @@
 //! cargo run --release -p cc-inject --example notepad_probe
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
-use cc_inject::Gap;
+use cc_inject::Put;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Controls::EM_SETSEL;
+use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const TEXT: &str = "better butter coffee cookies happy little kitten follow yellow ball valley tell letter still message summer dinner ";
@@ -43,7 +44,7 @@ fn shows(window: HWND, file: &str) -> bool {
 fn text(field: HWND) -> String {
     let mut buf = vec![0u16; 4096];
     let n = unsafe { SendMessageW(field, WM_GETTEXT, WPARAM(buf.len()), LPARAM(buf.as_mut_ptr() as isize)) };
-    String::from_utf16_lossy(&buf[..n.0 as usize])
+    String::from_utf16_lossy(&buf[..n.0 as usize]).replace("\r\n", "\n").replace('\r', "\n")
 }
 
 /// Letters missing or different, by the longest part both have in common.
@@ -66,6 +67,24 @@ fn wrong(want: &str, got: &str) -> usize {
 fn only_from(sent: &str, got: &str) -> bool {
     let mut left: Vec<char> = sent.chars().collect();
     got.chars().all(|c| left.iter().position(|&l| l == c).map(|at| left.swap_remove(at)).is_some())
+}
+
+/// How the text goes in.
+enum Way {
+    Keys(u64),
+    /// With 12 ms between them, and Notepad is asked for its caret all the while.
+    KeysAsked,
+    /// Each second word without keys and the next one with 12 ms between its keys, as when
+    /// somebody types on after a suggestion.
+    WordsWithout,
+}
+
+/// Asks the field for its caret every millisecond until `stop`.
+fn ask(field: isize, stop: &AtomicBool) {
+    while !stop.load(Ordering::Relaxed) {
+        unsafe { SendMessageW(HWND(field as *mut _), EM_GETSEL, WPARAM(0), LPARAM(0)) };
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -116,21 +135,57 @@ fn main() -> anyhow::Result<()> {
     };
     let ms = Duration::from_millis;
     let ways = [
-        ("12 ms", Gap::fixed(ms(12))),
-        ("until it is in", Gap::until_in(ms(12), ms(100))),
-        ("24 ms", Gap::fixed(ms(24))),
-        ("in bursts", Gap::NONE),
+        ("12 ms", Way::Keys(12)),
+        ("words without keys", Way::WordsWithout),
+        ("12 ms, asked all the while", Way::KeysAsked),
+        ("in bursts", Way::Keys(0)),
     ];
+    let keys = |text: &str, gap| -> anyhow::Result<()> {
+        anyhow::ensure!(cc_inject::type_text_keys(text, ms(gap), there)?, "another window or tab came to the front");
+        Ok(())
+    };
+    let put = |delete: &str, text: &str| -> anyhow::Result<()> {
+        let put = cc_inject::put(delete, text, there);
+        anyhow::ensure!(put == Some(Put::In), "a word did not go in: {put:?}");
+        Ok(())
+    };
     let mut sums = [(0, Duration::ZERO, 0); 4];
+    let mut puts: Vec<Duration> = Vec::new();
+    let mut fixes = 0;
     let done = (|| -> anyhow::Result<()> {
         for round in 0..ROUNDS {
-            for (n, (way, gap)) in ways.iter().enumerate() {
+            for (n, (way, how)) in ways.iter().enumerate() {
                 if n > 1 && round % 3 > 0 {
                     continue;
                 }
                 clear()?;
                 let since = Instant::now();
-                anyhow::ensure!(cc_inject::type_text_keys(TEXT, *gap, there)?, "another window or tab came to the front");
+                match how {
+                    Way::Keys(gap) => keys(TEXT, *gap)?,
+                    Way::KeysAsked => {
+                        let (stop, field) = (AtomicBool::new(false), field.0 as isize);
+                        std::thread::scope(|scope| {
+                            scope.spawn(|| ask(field, &stop));
+                            let done = keys(TEXT, 12);
+                            stop.store(true, Ordering::Relaxed);
+                            done
+                        })?;
+                    }
+                    Way::WordsWithout => {
+                        for (n, word) in TEXT.split_inclusive(' ').enumerate() {
+                            if n % 2 == 1 {
+                                keys(word, 12)?;
+                                // The app looks whether the last letter is there first.
+                                std::thread::sleep(ms(30));
+                                continue;
+                            }
+                            let since = Instant::now();
+                            put("", word)?;
+                            puts.push(since.elapsed());
+                            std::thread::sleep(ms(30));
+                        }
+                    }
+                }
                 let took = since.elapsed();
                 std::thread::sleep(ms(300));
                 look(TEXT)?;
@@ -140,16 +195,23 @@ fn main() -> anyhow::Result<()> {
                 sums[n].2 += TEXT.chars().count();
                 if got != TEXT {
                     println!("{way}: {got:?}");
+                    continue;
                 }
-                // Then as a fix does it.
-                if n == 1 {
-                    let all = cc_inject::backspace_slow(20, *gap, there)? == 20
-                        && cc_inject::type_text_keys("summer dinner ", *gap, there)?;
-                    anyhow::ensure!(all, "another window or tab came to the front");
+                // Then a fix behind a space and one behind Enter, and the user types on at once.
+                if matches!(how, Way::WordsWithout) {
+                    put("dinner ", "dinners ")?;
+                    keys("so thhe\n", 12)?;
+                    std::thread::sleep(ms(30));
+                    put("thhe\n", "the\n")?;
+                    keys("still ", 12)?;
                     std::thread::sleep(ms(300));
-                    look(&format!("{TEXT}summer dinner "))?;
-                    let want = format!("{}summer dinner ", &TEXT[..TEXT.len() - 20]);
-                    println!("{way}, after 20 Backspaces: {} letters wrong", wrong(&want, &ours.borrow()));
+                    look(&format!("{TEXT}dinners so thhe\nthe\nstill "))?;
+                    let want = format!("{}dinners so the\nstill ", TEXT.strip_suffix("dinner ").unwrap());
+                    let bad = wrong(&want, &ours.borrow());
+                    fixes += bad;
+                    if bad > 0 {
+                        println!("{way}, after two fixes: {:?}", ours.borrow());
+                    }
                 }
             }
         }
@@ -157,6 +219,11 @@ fn main() -> anyhow::Result<()> {
     })();
     for ((way, _), (wrong, took, all)) in ways.iter().zip(sums) {
         println!("{way}: {wrong} of {all} letters wrong, {:.1} ms a letter", took.as_secs_f32() * 1000.0 / all.max(1) as f32);
+    }
+    puts.sort();
+    if let Some(slowest) = puts.last() {
+        println!("{} words without keys: half within {:.1?}, the slowest {slowest:.1?}", puts.len(), puts[puts.len() / 2]);
+        println!("words without keys, after two fixes: {fixes} letters wrong");
     }
     if done.is_ok() {
         clear()?;
