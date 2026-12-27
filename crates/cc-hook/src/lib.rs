@@ -1995,6 +1995,30 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_waits_for_the_last_held_key_that_is_just_going_in() {
+        let r = rig();
+        assert!(r.swallow.begin_capture(0) && r.key('a'));
+        let app = Arc::new(Mutex::new(String::new()));
+        let (began, begins) = mpsc::channel();
+        let main_loop = std::thread::spawn({
+            let (swallow, app) = (r.swallow.clone(), app.clone());
+            move || {
+                let turn = swallow.turn();
+                assert!(swallow.claim(&turn, 1));
+                began.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                app.lock().unwrap().push('a');
+            }
+        });
+        begins.recv().unwrap();
+        assert!(!r.plain(press(vk::TAB, 0)));
+        app.lock().unwrap().push('|');
+        main_loop.join().unwrap();
+        assert_eq!(*app.lock().unwrap(), "a|");
+        assert_eq!(r.typed(), "", "it is the main loop's to type");
+    }
+
+    #[test]
     fn a_key_does_not_wait_forever_for_an_app_that_is_stuck_typing() {
         let r = rig();
         assert!(r.swallow.begin_capture(0) && r.key('a') && r.key('b'));
