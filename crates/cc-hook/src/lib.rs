@@ -100,7 +100,7 @@ pub enum HookEvent {
     /// A text key swallowed while capture was on, its number among them
     /// ([`SwallowState::end_capture`]), and the window in front that it was typed into. The
     /// orchestrator must replay it there after its own injection. '\u{8}' is Backspace, '\n'
-    /// is Enter.
+    /// is Enter and '\t' is Tab.
     Captured(char, u64, isize),
     /// A mouse button went down: the caret may have moved or another field taken focus.
     Click,
@@ -159,8 +159,8 @@ impl Field {
             Some(left) => self.left = left.into(),
             None => self.left.clear(),
         }
-        // Enter may have sent a message or moved the focus, and Backspace have emptied the field.
-        self.asks &= !matches!(c, '\n' | '\u{8}');
+        // Enter may have sent a message, Tab have moved the focus and Backspace emptied the field.
+        self.asks &= !matches!(c, '\n' | '\t' | '\u{8}');
     }
     /// The caret or the focus may be elsewhere.
     fn leave(&mut self) {
@@ -208,7 +208,7 @@ pub struct SwallowState {
     window: AtomicIsize,
     /// Bit 0: capture is on, so text keys are swallowed and reported as `Captured` and
     /// cannot interleave with an injection in progress. Bit 1: it is on for an undo that the
-    /// orchestrator has not begun yet. Above them 30 bits that count the captured characters,
+    /// orchestrator is not done with yet. Above them 30 bits that count the captured characters,
     /// and 32 that count the keys and clicks that reached the app. One word, so that a key
     /// cannot cross the start or the end of a capture.
     gate: AtomicU64,
@@ -524,7 +524,7 @@ impl SwallowState {
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |g| over(g).then_some(g & !CAPTURING))
             .is_ok()
     }
-    /// The orchestrator begins with the undo, or finds that there is none. From here on it ends
+    /// The orchestrator is done with the undo, or finds that there is none. From here on it ends
     /// the capture as usual.
     pub fn take_undo(&self) {
         self.gate.fetch_and(!UNDO_ASKED, Ordering::SeqCst);
@@ -546,6 +546,10 @@ impl SwallowState {
         self.withdraw_undo();
         self.keep_hold();
         self.gate.fetch_or(CAPTURING | UNDO_ASKED, Ordering::SeqCst);
+    }
+    /// An undo was asked for and is not over.
+    fn undoing(&self) -> bool {
+        self.gate.load(Ordering::SeqCst) & UNDO_ASKED != 0
     }
     pub fn capturing(&self) -> bool {
         self.gate.load(Ordering::SeqCst) & CAPTURING != 0
@@ -606,7 +610,7 @@ impl Drop for HookHandle {
 /// and clicks had reached the app when it happened, its own key included when that went through
 /// ([`SwallowState::passed`]). It must not block. `type_keys` types held keys again, as long as
 /// the window it is given is in front
-/// ('\u{8}' is Backspace, '\n' is Enter) when the orchestrator is stuck, or when something else
+/// ('\u{8}' is Backspace, '\n' is Enter, '\t' is Tab) when the orchestrator is stuck, or when something else
 /// is about to overtake them. It is called on the hook thread, also from inside a hook, and
 /// should be done in the time it is given.
 pub fn start(
@@ -992,6 +996,8 @@ impl Router {
             (Typed::Text(text), _) => &text.chars[..text.len],
             (Typed::Nothing, HookEvent::Backspace) => &['\u{8}'],
             (Typed::Nothing, HookEvent::Enter) => &['\n'],
+            // Held like a letter behind an undo: going ahead of it, it would call the undo off.
+            (Typed::Nothing, HookEvent::Tab(0)) if !p.shift && !p.win && state.undoing() => &['\t'],
             _ => &[][..],
         };
         if chars.is_empty() {
@@ -2429,7 +2435,10 @@ mod tests {
         }
         r.swallow.shows(11, false, "brown");
         r.swallow.offer_undo(1000);
-        assert!(again(press(vk::BACK, 0)) && !again(press(vk::TAB, 0)), "after an undo");
+        assert!(again(press(vk::BACK, 0)) && again(press(vk::TAB, 0)));
+        assert!(matches!(r.events().last(), Some((_, E::Captured('\t', ..)))), "held behind the undo, and for the app");
+        r.swallow.take_undo();
+        assert!(!again(press(vk::TAB, 0)), "after the undo it goes to the app");
         r.swallow.shows(12, false, " ");
         assert!(!again(press(vk::TAB, 0)), "nothing to be seen");
     }

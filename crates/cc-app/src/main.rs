@@ -68,8 +68,6 @@ const N_PREDICT: u32 = 24;
 /// So much of a field's text is read, in characters. The first `word::MARGIN` of a longer one
 /// are only looked through for secrets.
 const CONTEXT_CHARS: usize = 800 + word::MARGIN;
-/// While the model takes longer than this to answer, the page may have changed the text.
-const LOOK_HOLDS: Duration = Duration::from_millis(50);
 /// How far behind the caret the line is looked at.
 const BEHIND_CHARS: usize = 200;
 const REVERT_WINDOW_MS: u64 = 3000;
@@ -330,9 +328,11 @@ struct App {
     arrived: Instant,
     /// The same of the last key or click that is no Ctrl, Shift or the like.
     pressed: Instant,
-    /// The count of keys (`applied`) at the last look that found the shadow right, and when that
-    /// was.
-    looked: Option<(u64, Instant)>,
+    /// The count of keys (`applied`) at the last look that found the shadow right.
+    looked: Option<u64>,
+    /// The model had not answered yet at the last look, so the page may have changed the text
+    /// since.
+    awaited: bool,
     /// The field is one that text may go into, the shadow has its text, and nothing stands
     /// behind the caret on its line. As of the last look, as long as only text was typed since.
     fits: bool,
@@ -356,6 +356,8 @@ struct App {
     /// The window whose field last gave its text through UIA. Once a field has, a fix there
     /// is typed only after reading that the field ends with the word.
     text_hwnd: isize,
+    /// This field has been asked for its text, whether it gave it or not.
+    text_tried: bool,
     /// How fixes landed per app (`Store::landing`), cached; refreshed with each check.
     landing: HashMap<String, Landing>,
     in_terminal: bool,
@@ -392,6 +394,7 @@ impl App {
             arrived: desk.now(),
             pressed: desk.now(),
             looked: None,
+            awaited: false,
             fits: false,
             verify_at: None,
             space_due: false,
@@ -469,6 +472,7 @@ impl App {
             last_window: 0,
             last_element: 0,
             text_hwnd: 0,
+            text_tried: false,
             landing: HashMap::new(),
             in_terminal: false,
             bursts_fail: BURSTS_FAIL_EXES.iter().map(|exe| exe.to_string()).collect(),
@@ -733,7 +737,9 @@ impl App {
             self.resync_at = Some(self.desk.now() + Duration::from_millis(50));
             return;
         }
-        if let Some(t) = self.field().text_before_caret(CONTEXT_CHARS) {
+        let text = self.field().text_before_caret(CONTEXT_CHARS);
+        self.text_tried = true;
+        if let Some(t) = text {
             self.text_hwnd = self.last_hwnd;
             if self.keys_in_flight() {
                 self.resync_at = Some(self.desk.now() + Duration::from_millis(50));
@@ -776,6 +782,7 @@ impl App {
         self.stop_looking();
         self.looked = None;
         self.fits = false;
+        self.text_tried = false;
         self.hides_spaces = false;
         if let Some((_, _, cancel)) = self.ahead.take() {
             cancel.cancel();
@@ -831,13 +838,13 @@ impl App {
     /// it also takes the field's text as the shadow: there may be more of it than was typed
     /// here, and the app may have changed a letter.
     fn look_at_field(&mut self, adopt: bool) -> Look {
-        if self.looked.is_some_and(|(applied, _)| applied == self.applied) {
+        if self.looked == Some(self.applied) {
             return Look::Fits;
         }
         let look = self.compare_with_field(adopt);
         match look {
             Look::Fits => {
-                self.looked = Some((self.applied, self.desk.now()));
+                self.looked = Some(self.applied);
                 self.fits = !self.is_text_behind();
             }
             Look::No => self.fits = false,
@@ -857,7 +864,9 @@ impl App {
             self.pending = true;
             return Look::Lags;
         }
-        let Some(field) = self.field().text_before_caret(CONTEXT_CHARS) else {
+        let text = self.field().text_before_caret(CONTEXT_CHARS);
+        self.text_tried = true;
+        let Some(field) = text else {
             // It has never given its text: there is only the shadow to go by.
             return if self.text_hwnd == self.last_hwnd { Look::No } else { Look::Fits };
         };
@@ -879,8 +888,12 @@ impl App {
         let takes = adopt && !hidden && self.fix_check.is_none() && (all || !self.shadow.anchored());
         match tail {
             Same => {
-                let space = self.shadow.text().ends_with(char::is_whitespace);
-                self.hides_spaces |= std::mem::take(&mut self.space_due) && !space;
+                let missed = std::mem::take(&mut self.space_due);
+                if !self.shadow.text().ends_with(char::is_whitespace) {
+                    self.hides_spaces |= missed;
+                } else if !hidden {
+                    self.hides_spaces = false;
+                }
             }
             SpaceAdded if takes => {}
             // Either the page has taken it out, or this field does not give it. The next letter
@@ -940,7 +953,7 @@ impl App {
 
     /// Lets Ctrl+Alt+Right ask for a sentence where there is a text to go on from.
     fn offer_sentence_key(&mut self) {
-        let here = self.fits && self.active() && self.engine_ready && !self.in_terminal;
+        let here = self.fits && self.engine_ready && !self.in_terminal;
         if here && !self.shadow.text().trim().is_empty() {
             self.swallow.take_sentence_key(self.seen());
         } else {
@@ -1021,13 +1034,18 @@ impl App {
                 }
             };
             let top = match answer {
-                Some(None) => return,
+                Some(None) => {
+                    self.awaited = true;
+                    return;
+                }
                 Some(Some(Ok(top))) => Some(top),
                 // The sentence can do without.
                 Some(Some(Err(_))) | None => self.wants_sentence.then(Vec::new),
             };
             if let Some(top) = top {
-                self.looked = self.looked.filter(|(_, at)| self.since(*at) < LOOK_HOLDS);
+                if std::mem::take(&mut self.awaited) {
+                    self.looked = None;
+                }
                 match self.look_at_field(false) {
                     Look::Lags => return,
                     Look::Fits => self.offer_from(&top),
@@ -1119,8 +1137,16 @@ impl App {
         if sent.trim().is_empty() { "" } else { sent }
     }
 
+    /// The shadow is all there is to know of the text before the caret, so that a secret in it
+    /// is seen. Not so after a click, say, until the field has been read.
+    fn is_text_known(&self) -> bool {
+        let gives_none = self.in_terminal || (self.text_tried && self.text_hwnd != self.last_hwnd);
+        self.resync_at.is_none() && (self.shadow.anchored() || gives_none)
+    }
+
     /// The model's answer to what may follow the text before the word at the caret; asks it
-    /// unless that is done. None where nothing is to be asked, Err where it must not be.
+    /// unless that is done. None where nothing is to be asked, or not yet, and Err where it must
+    /// not be.
     fn ask_about_word(&mut self) -> Result<Option<Answer>, &'static str> {
         let Some(before) = self.before_word() else { return Ok(None) };
         let prompt = self.prompt_for(&before)?;
@@ -1135,7 +1161,8 @@ impl App {
             return Ok(None);
         }
         // Looking at the focus may have found another field.
-        self.before_word().map(|before| self.ask_model(&before)).transpose()
+        let before = self.before_word().filter(|_| self.is_text_known());
+        before.map(|before| self.ask_model(&before)).transpose()
     }
 
     /// What the model is sent to go on from `ctx`: recently accepted sentences in this app give
@@ -1191,6 +1218,9 @@ impl App {
     /// word close to the typo (`fixgate::model_prefers`). With no engine, no text before the
     /// typo to ask about, or one with a secret in it, a rules fix goes in as it is. Never waits.
     fn settle(&mut self, ctx: &str, c: &cc_correct::Candidate, guess: bool) -> Verdict {
+        if !self.is_text_known() {
+            return Verdict::Leave("the text before it has not been read yet");
+        }
         let asked = if self.engine_ready && !self.to_send(ctx).is_empty() { self.ask_model(ctx).ok() } else { None };
         let Some(answer) = asked else {
             return if guess { Verdict::Leave("there is no model to ask") } else { Verdict::Type(c.replacement.clone()) };
@@ -1957,6 +1987,7 @@ impl App {
             let ev = match c {
                 '\u{8}' => HookEvent::Backspace,
                 '\n' => HookEvent::Enter,
+                '\t' => HookEvent::Tab(0),
                 _ => HookEvent::Char(c),
             };
             self.arrived = at;
@@ -1971,11 +2002,11 @@ impl App {
     /// The hook holds the keys that come after the one that asked for this.
     fn revert_fix(&mut self) {
         self.undo_last_fix();
+        self.swallow.take_undo();
         self.end_capture();
     }
 
     fn undo_last_fix(&mut self) {
-        self.swallow.take_undo();
         self.swallow.withdraw_undo();
         let Some(fix) = self.last_fix.take() else { return };
         self.cancel_ghost();
@@ -2190,8 +2221,9 @@ impl App {
         self.logprob_sum += logprob.unwrap_or_default();
         self.tok_count += 1;
         self.offer.confidence = (self.logprob_sum / self.tok_count as f32).exp();
-        // A newline in a ghost would submit the line in chat fields and terminals.
-        let text = text.replace(['\r', '\n'], "");
+        // A newline in a ghost would submit the line in chat fields and terminals, and a tab
+        // leave the field.
+        let text = text.replace(char::is_control, "");
         let mut text = text.as_str();
         if self.space_typed && !text.is_empty() {
             self.space_typed = false;

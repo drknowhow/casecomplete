@@ -3,7 +3,7 @@
 //!
 //! Contract:
 //! - `type_text`: KEYEVENTF_UNICODE key down/up pairs in one SendInput call. '\n' is sent as
-//!   VK_RETURN. Surrogate pairs sent as two UNICODE events.
+//!   VK_RETURN and '\t' as VK_TAB. Surrogate pairs sent as two UNICODE events.
 //! - `backspace(n)`: n VK_BACK presses in one SendInput call.
 //! - `press(vk, ctrl, shift, alt)`: a single chord.
 //! - `select_back(n)`: n x Shift+Left (used by the select-and-retype strategy).
@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThre
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
-    VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
     VK_V,
 };
 
@@ -259,13 +259,22 @@ fn ctrl_back(held: &[VIRTUAL_KEY]) -> Vec<INPUT> {
         .collect()
 }
 
+/// The key of a character that is always typed as one.
+fn key_of(ch: char) -> Option<VIRTUAL_KEY> {
+    match ch {
+        '\n' => Some(VK_RETURN),
+        '\t' => Some(VK_TAB),
+        _ => None,
+    }
+}
+
 /// Records for one character: modifiers down, key down/up, modifiers up; or a unicode pair.
 /// `scan` is `VkKeyScanEx` under the target's layout. A held modifier would change what the
 /// key types and Caps Lock would flip a letter's case, so in those states the character goes
 /// as a unicode packet, which neither affects.
 pub(crate) fn char_inputs(ch: char, scan: impl Fn(u16) -> i16, live: Live) -> Vec<INPUT> {
-    if ch == '\n' {
-        return vec![vk_event(VK_RETURN.0, false, false), vk_event(VK_RETURN.0, true, false)];
+    if let Some(key) = key_of(ch) {
+        return vec![vk_event(key.0, false, false), vk_event(key.0, true, false)];
     }
     if ch == '\r' {
         return Vec::new();
@@ -493,10 +502,7 @@ pub(crate) fn unicode_inputs(text: &str) -> Vec<INPUT> {
     for ch in text.chars() {
         match ch {
             '\r' => {}
-            '\n' => {
-                out.push(vk_event(VK_RETURN.0, false, false));
-                out.push(vk_event(VK_RETURN.0, true, false));
-            }
+            '\n' | '\t' => out.extend(key_of(ch).iter().flat_map(|key| [vk_event(key.0, false, false), vk_event(key.0, true, false)])),
             _ => {
                 // A char outside the BMP encodes to two units (surrogate pair), each sent
                 // as its own UNICODE down/up pair.
@@ -714,14 +720,21 @@ mod tests {
     }
 
     #[test]
-    fn newline_is_vk_return_and_cr_is_skipped() {
-        for text in ["\n", "\r\n"] {
-            let v = unicode_inputs(text);
-            assert_eq!(v.len(), 2, "text {:?}", text);
+    fn newline_and_tab_are_keys_and_cr_is_skipped() {
+        let live = Live { modifier_held: true, ..Live::default() };
+        let typed = |ch| char_inputs(ch, |_| panic!("no need to ask the layout"), live);
+        for (v, key) in [
+            (unicode_inputs("\n"), VK_RETURN),
+            (unicode_inputs("\r\n"), VK_RETURN),
+            (unicode_inputs("\t"), VK_TAB),
+            (typed('\n'), VK_RETURN),
+            (typed('\t'), VK_TAB),
+        ] {
+            assert_eq!(v.len(), 2, "{key:?}");
             let f: Vec<_> = v.iter().map(fields).collect();
-            assert_eq!(f[0].0, VK_RETURN.0);
+            assert_eq!(f[0].0, key.0);
             assert!(!is_unicode(f[0].2) && !is_up(f[0].2));
-            assert_eq!(f[1].0, VK_RETURN.0);
+            assert_eq!(f[1].0, key.0);
             assert!(!is_unicode(f[1].2) && is_up(f[1].2));
             assert!(f.iter().all(|x| x.3 == INJECT_TAG));
         }
