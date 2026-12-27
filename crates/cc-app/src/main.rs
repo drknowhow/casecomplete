@@ -68,6 +68,8 @@ const N_PREDICT: u32 = 24;
 /// So much of a field's text is read, in characters. The first `word::MARGIN` of a longer one
 /// are only looked through for secrets.
 const CONTEXT_CHARS: usize = 800 + word::MARGIN;
+/// A held Tab or Enter waits so long at most for the user to let go of Shift.
+const SHIFT_WAITS: Duration = Duration::from_millis(500);
 /// How far behind the caret the line is looked at.
 const BEHIND_CHARS: usize = 200;
 const REVERT_WINDOW_MS: u64 = 3000;
@@ -270,6 +272,8 @@ struct App {
     /// The space before that sentence is in the text already, and not in what the model was
     /// sent: it will begin with one.
     space_typed: bool,
+    /// The model has begun a new line for it, so it does not go on with the last word.
+    new_line: bool,
     /// The text before the caret ends with a word that the user has just taken, so it is whole.
     word_taken: bool,
     /// The user has put the suggestion for this word away.
@@ -424,6 +428,7 @@ impl App {
             word_conf: settings.word_confidence,
             wants_sentence: false,
             space_typed: false,
+            new_line: false,
             word_taken: false,
             put_away: false,
             style_lines: Vec::new(),
@@ -1108,6 +1113,7 @@ impl App {
             self.tok_count = 0;
             self.logprob_sum = 0.0;
             self.space_typed = sent.len() < before.len();
+            self.new_line = false;
             self.desk.complete(self.gen, prompt, N_PREDICT, self.cancel.clone());
         }
     }
@@ -1958,6 +1964,12 @@ impl App {
         let arrived = self.arrived;
         for (c, number, window, at) in keys {
             swallow.keep_hold();
+            // They were pressed before Shift was, and are other keys with it.
+            let until = self.desk.now() + SHIFT_WAITS;
+            while matches!(c, '\t' | '\n') && self.desk.shift_held() && self.desk.now() < until {
+                swallow.keep_hold();
+                self.desk.sleep(Duration::from_millis(10));
+            }
             let gap = self.key_gap();
             let elsewhere = Cell::new(false);
             let desk = self.desk.clone();
@@ -2226,11 +2238,16 @@ impl App {
         self.logprob_sum += logprob.unwrap_or_default();
         self.tok_count += 1;
         self.offer.confidence = (self.logprob_sum / self.tok_count as f32).exp();
-        let (text, over) = offer::on_one_line(&text, !self.offer.text.trim().is_empty());
         let mut text = text.as_str();
+        if let Some(rest) = offer::after_empty_lines(text).filter(|_| self.offer.text.trim().is_empty()) {
+            self.new_line = true;
+            text = rest;
+        }
+        let (line, over) = offer::first_line(text);
+        let mut text = line.as_str();
         if self.space_typed && !text.is_empty() {
             self.space_typed = false;
-            if text.starts_with(char::is_alphanumeric) {
+            if text.starts_with(char::is_alphanumeric) && !self.new_line {
                 // It goes on with the word before the space, and that one is over.
                 self.cancel_ghost();
                 return;
@@ -2250,6 +2267,9 @@ impl App {
         }
         if over {
             self.stop_the_model();
+            if self.context_open {
+                self.record_context(None);
+            }
         }
     }
 
