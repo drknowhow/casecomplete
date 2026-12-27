@@ -54,6 +54,10 @@ CREATE TABLE IF NOT EXISTS fix_checks(
     landed   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_fix_checks_app ON fix_checks(app_exe COLLATE NOCASE, ts);
+CREATE TABLE IF NOT EXISTS keys_for(
+    event_id INTEGER PRIMARY KEY,
+    keys     INTEGER NOT NULL
+);
 ";
 
 const SCHEMA_V1: &str = "
@@ -380,6 +384,16 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// The user pressed `keys` keys to have suggestion `id` typed. One, unless told otherwise.
+    pub fn log_keys(&self, id: i64, keys: u32) -> Result<()> {
+        if keys > 1 {
+            self.conn
+                .prepare_cached("INSERT OR REPLACE INTO keys_for(event_id, keys) VALUES (?1, ?2)")?
+                .execute(params![id, keys])?;
+        }
+        Ok(())
+    }
+
     /// Set the outcome of an event (and `outcome_ts` to now).
     ///
     /// The first outcome wins, except that `Reverted` and `Overwritten`
@@ -397,15 +411,15 @@ impl Store {
 
     /// Aggregate metrics over events with `ts >= since_unix_ms` (all if `None`).
     ///
-    /// `chars_saved` = characters of accepted completions, less the Tab + characters of the
-    /// typed word for every kept fix.
+    /// `chars_saved` = characters of accepted completions, less the keys pressed for them
+    /// ([`Store::log_keys`]) + characters of the typed word for every kept fix.
     pub fn metrics(&self, since_unix_ms: Option<i64>) -> Result<Metrics> {
         let since = since_unix_ms.unwrap_or(i64::MIN);
         let tx = self.conn.unchecked_transaction()?;
         let mut m = tx.query_row(
             "SELECT COUNT(*), \
                COALESCE(SUM(CASE \
-                 WHEN source = 'llm_complete' AND outcome = 'accepted' THEN MAX(length(replacement) - 1, 0) \
+                 WHEN source = 'llm_complete' AND outcome = 'accepted' THEN MAX(length(replacement) - COALESCE(keys, 1), 0) \
                  WHEN source <> 'llm_complete' AND outcome = 'kept' THEN length(original) \
                  ELSE 0 END), 0), \
                COUNT(CASE WHEN source <> 'llm_complete' AND action = 'auto' THEN 1 END), \
@@ -420,7 +434,7 @@ impl Store {
                COUNT(CASE WHEN source = 'llm_complete' AND outcome = 'typed' THEN 1 END), \
                COUNT(CASE WHEN source = 'llm_complete' AND outcome = 'reverted' THEN 1 END), \
                COUNT(CASE WHEN source = 'llm_complete' AND outcome = 'ignored' THEN 1 END) \
-             FROM events WHERE ts >= ?1",
+             FROM events LEFT JOIN keys_for ON event_id = id WHERE ts >= ?1",
             [since],
             |r| {
                 Ok(Metrics {
@@ -638,10 +652,10 @@ impl Store {
                COUNT(CASE WHEN source <> 'llm_complete' AND outcome IN ('kept', 'accepted') THEN 1 END), \
                COUNT(CASE WHEN source <> 'llm_complete' AND outcome = 'reverted' THEN 1 END), \
                COALESCE(SUM(CASE \
-                 WHEN source = 'llm_complete' AND outcome = 'accepted' THEN MAX(length(replacement) - 1, 0) \
+                 WHEN source = 'llm_complete' AND outcome = 'accepted' THEN MAX(length(replacement) - COALESCE(keys, 1), 0) \
                  WHEN source <> 'llm_complete' AND outcome = 'kept' THEN length(original) \
                  ELSE 0 END), 0) \
-             FROM events WHERE ts >= ?3 GROUP BY 1",
+             FROM events LEFT JOIN keys_for ON event_id = id WHERE ts >= ?3 GROUP BY 1",
         )?;
         let rows = stmt.query_map(params![offset, DAY_MS, since], |r| {
             Ok((
@@ -1126,6 +1140,24 @@ mod tests {
         assert_eq!((m.fixes_auto, m.fixes_kept, m.fixes_reverted), (2, 1, 0), "one is still open");
         assert_eq!(m.chars_saved, 2 * (11 - 1) + 3, "undone text saved nothing, and Tab is a key too");
         assert_eq!(s.recent_accepted(9, None).unwrap().len(), 2, "nor is it an example of the user's style");
+    }
+
+    #[test]
+    fn every_key_for_a_suggestion_is_deducted() {
+        let dir = TempDir::new();
+        let s = Store::open(&dir.db()).unwrap();
+        // Ten characters each. What nothing was logged for took one key, as before.
+        for (keys, outcome) in [(None, Outcome::Accepted), (Some(1), Outcome::Accepted), (Some(3), Outcome::Accepted), (Some(12), Outcome::Accepted), (Some(2), Outcome::Ignored)] {
+            let id = s.log(&completion("a.exe", " ten chars")).unwrap();
+            s.set_outcome(id, outcome).unwrap();
+            if let Some(keys) = keys {
+                s.log_keys(id, keys).unwrap();
+            }
+        }
+        let m = s.metrics(None).unwrap();
+        assert_eq!((m.completions_shown, m.completions_accepted, m.chars_saved), (5, 4, 9 + 9 + 7));
+        let day = &s.daily_series(1, 0).unwrap()[0];
+        assert_eq!((day.shown, day.accepted, day.chars_saved), (5, 4, 9 + 9 + 7));
     }
 
     #[test]

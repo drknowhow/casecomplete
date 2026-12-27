@@ -288,25 +288,29 @@ pub fn shape(s: &str) -> String {
 }
 
 /// How the end of the field's text relates to the end of the shadow buffer.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tail {
     Same,
+    /// All but spaces at the end, which some fields never give.
+    SpacesDue,
     /// The field is the shadow without its last few characters: UIA has not caught up.
     Behind,
     /// Something changed the text without the shadow seeing it.
     Different,
 }
 
-pub fn compare(field: &str, shadow: &str) -> Tail {
-    if same_tail(field, shadow) {
-        return Tail::Same;
+/// `all`: the shadow holds all of the field's text before the caret, and not just its end.
+pub fn compare(field: &str, shadow: &str, all: bool) -> Tail {
+    if if all { comparable(field) == comparable(shadow) } else { same_tail(field, shadow) } {
+        let due = spaces_at_end(field) < spaces_at_end(shadow);
+        return if due { Tail::SpacesDue } else { Tail::Same };
     }
     let chars: Vec<char> = shadow.chars().collect();
     for k in 1..=LAG.min(chars.len()) {
         let older: String = chars[..chars.len() - k].iter().collect();
         // The end of a short text tells little: there all of it has to be the same.
         let short = comparable(&older);
-        let behind = if short.len() < TAIL / 2 { !short.is_empty() && comparable(field) == short } else { same_tail(field, &older) };
+        let behind = if all || short.len() < TAIL / 2 { !short.is_empty() && comparable(field) == short } else { same_tail(field, &older) };
         if behind {
             return Tail::Behind;
         }
@@ -314,8 +318,7 @@ pub fn compare(field: &str, shadow: &str) -> Tail {
     Tail::Different
 }
 
-/// [`compare`] does not look at them, since some fields keep them back.
-pub fn spaces_at_end(s: &str) -> usize {
+fn spaces_at_end(s: &str) -> usize {
     s.chars().rev().take_while(|c| c.is_whitespace()).count()
 }
 
@@ -574,6 +577,7 @@ mod tests {
 
     #[test]
     fn compare_tells_a_lagging_field_from_a_changed_one() {
+        let compare = |field, shadow| super::compare(field, shadow, false);
         let shadow = "the quick brown fox jumps over the lazy dog";
         assert_eq!(compare("Once more: the quick brown fox jumps over the lazy dog", shadow), Tail::Same);
         assert_eq!(compare("the quick brown fox jumps over the lazy d", shadow), Tail::Behind);
@@ -584,6 +588,24 @@ mod tests {
         assert_eq!(compare("I see you to", "see you tom"), Tail::Different, "the end alone is too short");
         assert_eq!(compare("see you", "see you tom"), Tail::Behind, "a space at the end does not count");
         assert_eq!(compare("", "ab"), Tail::Different, "as after a chat message was sent");
+        assert_eq!(compare("the quick", "the quick "), Tail::SpacesDue);
+        assert_eq!(compare("the quick  ", "the quick "), Tail::Same);
+        assert_eq!(compare("the qui", "the quick "), Tail::Behind);
+    }
+
+    #[test]
+    fn all_of_a_text_is_compared_when_all_of_it_is_known() {
+        for (field, shadow, all, end) in [
+            ("abc", "abc", Tail::Same, Tail::Same),
+            ("other abc", "abc", Tail::Different, Tail::Same),
+            ("ab", "abc", Tail::Behind, Tail::Behind),
+            ("Once more: the quick brown fox", "the quick brown fox j", Tail::Different, Tail::Behind),
+            ("the quick brown fox", "the quick brown fox j", Tail::Behind, Tail::Behind),
+            ("the quick", "the quick ", Tail::SpacesDue, Tail::SpacesDue),
+        ] {
+            assert_eq!(compare(field, shadow, true), all, "{field:?} for {shadow:?}");
+            assert_eq!(compare(field, shadow, false), end, "{field:?} for {shadow:?}");
+        }
     }
 
     #[test]

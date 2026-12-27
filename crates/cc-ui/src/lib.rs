@@ -70,6 +70,8 @@ pub struct ContextSnapshot {
     pub sentence: bool,
     pub completion: String,
     pub confidence: f32,
+    /// The word confidence that was set then.
+    pub limit: f32,
     pub latency_ms: u32,
     pub outcome: Option<String>,
     pub privacy_block: Option<String>,

@@ -3,15 +3,17 @@
 ## Unreleased
 
 - One grey word takes the place of the grey sentence. It is the rest of the word you are typing or the next one, and it is shown only when the language model is sure enough of it and at least three letters are left. Tab types it, and the next word follows if there is one. In running text by people, about four of five words offered were right
-- Ctrl+Alt+Right asks for the rest of the sentence. Tab takes all of it and Ctrl+Tab one word, as before. The key goes to the program you are in where there are no suggestions: in terminals, while CaseComplete is paused and while no model runs
+- Ctrl+Alt+Right asks for the rest of the sentence. Tab takes all of it and Ctrl+Tab one word, as before. The key goes to the program you are in where there is nothing to go on from: in terminals, in an empty field, right after a click until the field has been read again, while CaseComplete is paused and while no model runs
 - Words come faster. The app asks the model once for each word, when the word before it ends, and looks up every further letter in that answer. Until now it waited for a pause of a tenth of a second and then had the model write a whole sentence
 - Ctrl+Tab switches tabs again while a grey word is on show, and Shift+Tab always goes to the program you are in
 - Esc puts words away until you begin the next one. While you delete, none is offered
 - No grey text is drawn when there is other text behind the cursor on the same line
 - The grey text moves along when a program moves its cursor late. Before, it could stand on top of the letter just typed
-- Right before a suggestion goes in, the app also checks that the text before the cursor is still the one it was made for
+- Right before a suggestion goes in, the app also checks that the text before the cursor is still the one it was made for. If your last letter is not there yet, it waits up to 0.15 seconds for it, and then leaves the text alone
+- Tab and Esc go to the program you are in as soon as your next key has made the grey text wrong, even if it has not left the screen yet. Holding one of them down after it was used for a suggestion does nothing more
+- The check for passwords, card numbers and other long numbers now covers all text that the language model gets. For a fix, the sentence before the one you type could go to it unchecked. The model runs on your PC, so that text did not leave it
 - The confidence setting now applies to words. It starts at 0.70, and a value set in 0.1.6 or earlier is not taken over, since it was measured over a sentence. At the right end of the slider no words are offered, and fixes go on
-- Words and sentences are counted apart, and Tab counts as a key, so a word you take saves one character less than it has letters
+- Words and sentences are counted apart. The keys you press for a suggestion are deducted from the characters it saved, so a word you take saves one less than it has letters
 - Fixes in a long text without a click or a caret key in between keep getting the language model's view. The text sent to it could grow until the model refused it, which was most likely in terminals
 
 ## 0.1.6 (2026-12-27)
