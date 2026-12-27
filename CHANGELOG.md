@@ -6,10 +6,13 @@
 - Ctrl+Alt+Z goes to the program you are in when there is no fix to undo, and also while CaseComplete is paused. On keyboard layouts where AltGr+Z types a letter, such as Polish, it types that letter
 - A grey suggestion goes away when you turn the mouse wheel or when another program types something, instead of staying over other text
 - After another program has typed into your field, the field is read again at once, not only after your next key
-- Tab no longer puts a suggestion into another field when a web page has moved the cursor there by itself
+- A fix, its undo and a suggestion go only into the field they were made for, also when a web page has moved the cursor to another field of the same window by itself
+- Keys you type while a fix goes in stay in order with a click, a caret key or a shortcut that follows at once, and go where you typed them. If another window comes to the front by itself in that moment, they are dropped instead of typed there
 - If the app gets stuck while it holds your keys during a fix, they are typed after about a second, in order and once
+- Pressing Backspace twice at once after a fix undoes it and then deletes a character. The second press used to be lost
+- Tab takes only the part of a suggestion that is on the screen, and is an ordinary Tab as long as nothing is
 - Letters that another program uses to steer the pointer while Caps Lock is held are not taken for typed text, if that program holds a mutex named `Local\CapsLockPointerKeys`
-- A suggestion counts as shown only when it was really drawn, and one you take while it is still being written now counts as taken. The time from key to suggestion is measured up to the moment it appears
+- A suggestion counts as shown only once it is on the screen, and one you take while it is still being written now counts as taken. The time from key to suggestion is measured up to the moment it appears
 - What became of suggestions is counted apart: taken, typed by you, taken and deleted again, ignored, and unknown. Only the words you took count as characters saved. Numbers from before this version stay as they were counted then
 - The tray counts only fixes known to have stayed as kept
 - The main loop is now tested as a whole, with simulated typing, windows and clock

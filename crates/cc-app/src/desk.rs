@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use cc_context::{FocusInfo, Rect};
 use cc_engine::{Answer, Engine};
-use cc_overlay::{GhostStyle, Overlay};
+use cc_hook::Turn;
+use cc_overlay::{GhostStyle, Overlay, Painted};
 use cc_tray::{Tray, TrayEvent, TrayState};
 use cc_ui::UiServer;
 use tokio_util::sync::CancellationToken;
@@ -22,8 +23,8 @@ pub enum How {
     Paste,
 }
 
-/// Asked before keys go in; they stop when it says no.
-pub type GoOn<'a> = &'a dyn Fn() -> bool;
+/// Asked before keys go in; they stop when it returns none. The turn lasts until they are in.
+pub type GoOn<'a, 't> = &'a dyn Fn() -> Option<Turn<'t>>;
 
 pub trait Desk {
     fn now(&self) -> Instant;
@@ -41,13 +42,16 @@ pub trait Desk {
     fn shortcut_modifier_held(&self) -> bool;
     fn alt_or_win_held(&self) -> bool;
     /// Deletes `delete` characters and types `text`, in one piece. False when it did not begin.
-    fn retype(&self, delete: usize, text: &str, go_on: GoOn) -> Result<bool>;
+    fn retype<'t>(&self, delete: usize, text: &str, go_on: GoOn<'_, 't>) -> Result<bool>;
     /// Returns how many Backspaces went in.
-    fn backspace(&self, n: usize, gap: Duration, go_on: GoOn) -> Result<usize>;
+    fn backspace<'t>(&self, n: usize, gap: Duration, go_on: GoOn<'_, 't>) -> Result<usize>;
     /// False when it was stopped.
-    fn type_text(&self, text: &str, how: How, gap: Duration, go_on: GoOn) -> Result<bool>;
+    fn type_text<'t>(&self, text: &str, how: How, gap: Duration, go_on: GoOn<'_, 't>) -> Result<bool>;
 
-    fn show_ghost(&self, text: &str, x: i32, y: i32, style: &GhostStyle);
+    /// Returns its number for `painted`.
+    fn show_ghost(&self, text: &str, x: i32, y: i32, style: &GhostStyle) -> u64;
+    /// Which ghost is on the screen. It gets there a moment after `show_ghost`.
+    fn painted(&self) -> Painted;
     fn show_underline(&self, at: Rect, fade_ms: u32);
     fn hide_overlay(&self);
 
@@ -108,13 +112,13 @@ impl Desk for Windows {
     fn alt_or_win_held(&self) -> bool {
         cc_inject::alt_or_win_held()
     }
-    fn retype(&self, delete: usize, text: &str, go_on: GoOn) -> Result<bool> {
+    fn retype<'t>(&self, delete: usize, text: &str, go_on: GoOn<'_, 't>) -> Result<bool> {
         cc_inject::retype(delete, text, go_on)
     }
-    fn backspace(&self, n: usize, gap: Duration, go_on: GoOn) -> Result<usize> {
+    fn backspace<'t>(&self, n: usize, gap: Duration, go_on: GoOn<'_, 't>) -> Result<usize> {
         cc_inject::backspace_slow(n, gap, go_on)
     }
-    fn type_text(&self, text: &str, how: How, gap: Duration, go_on: GoOn) -> Result<bool> {
+    fn type_text<'t>(&self, text: &str, how: How, gap: Duration, go_on: GoOn<'_, 't>) -> Result<bool> {
         match how {
             How::Keys => cc_inject::type_text_keys(text, gap, go_on),
             How::Unicode => cc_inject::type_text_slow(text, gap, go_on),
@@ -122,8 +126,11 @@ impl Desk for Windows {
         }
     }
 
-    fn show_ghost(&self, text: &str, x: i32, y: i32, style: &GhostStyle) {
-        self.overlay.show_ghost(text, x, y, style);
+    fn show_ghost(&self, text: &str, x: i32, y: i32, style: &GhostStyle) -> u64 {
+        self.overlay.show_ghost(text, x, y, style)
+    }
+    fn painted(&self) -> Painted {
+        self.overlay.painted()
     }
     fn show_underline(&self, at: Rect, fade_ms: u32) {
         self.overlay.show_underline(cc_overlay::Rect { x: at.x, y: at.y, w: at.w, h: at.h }, fade_ms);

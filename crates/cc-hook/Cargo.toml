@@ -9,3 +9,6 @@ anyhow.workspace = true
 log.workspace = true
 windows = { workspace = true, features = ["Win32_System_SystemInformation", "Win32_Security"] }
 crossbeam-channel.workspace = true
+
+[dev-dependencies]
+cc-inject = { path = "../cc-inject" }

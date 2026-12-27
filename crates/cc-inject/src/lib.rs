@@ -48,18 +48,17 @@ pub fn press(vk: u16, ctrl: bool, shift: bool, alt: bool) -> anyhow::Result<()> 
 
 /// `type_text` with `gap` between keys, for apps that reorder bursts. `gap` and `go_on` are
 /// those of [`type_text_keys`].
-pub fn type_text_slow(text: &str, gap: std::time::Duration, go_on: impl Fn() -> bool) -> anyhow::Result<bool> {
+pub fn type_text_slow<G>(text: &str, gap: std::time::Duration, go_on: impl Fn() -> Option<G>) -> anyhow::Result<bool> {
     send_while(unicode_inputs(text).chunks(2).map(<[INPUT]>::to_vec).collect(), gap, go_on)
 }
 
 /// `backspace` one key at a time with `gap` between keys, for as long as `go_on` says so
-/// before each. Returns how many went in.
-pub fn backspace_slow(n: usize, gap: std::time::Duration, go_on: impl Fn() -> bool) -> anyhow::Result<usize> {
+/// before each: `go_on` as in [`type_text_keys`]. Returns how many went in.
+pub fn backspace_slow<G>(n: usize, gap: std::time::Duration, go_on: impl Fn() -> Option<G>) -> anyhow::Result<usize> {
     for done in 0..n {
-        if !go_on() {
-            return Ok(done);
-        }
+        let Some(turn) = go_on() else { return Ok(done) };
         backspace(1)?;
+        drop(turn);
         std::thread::sleep(gap);
     }
     Ok(n)
@@ -68,16 +67,17 @@ pub fn backspace_slow(n: usize, gap: std::time::Duration, go_on: impl Fn() -> bo
 /// Types `text` as real key presses (virtual key + scan code under the foreground window's
 /// keyboard layout), falling back to a unicode packet for characters the layout cannot
 /// produce. Indistinguishable from physical typing for the target app. `gap` of zero sends
-/// everything in one burst. Goes on only while `go_on` says so: asked once before a burst,
-/// else before each character. False when it was stopped.
-pub fn type_text_keys(text: &str, gap: std::time::Duration, go_on: impl Fn() -> bool) -> anyhow::Result<bool> {
+/// everything in one burst. Goes on only while `go_on` returns something: asked once before a
+/// burst, else before each character. What it returns is kept until that burst or character
+/// is in. False when it was stopped.
+pub fn type_text_keys<G>(text: &str, gap: std::time::Duration, go_on: impl Fn() -> Option<G>) -> anyhow::Result<bool> {
     send_while(text_inputs(text), gap, go_on)
 }
 
 /// Deletes `n` characters before the caret and types `text`, as real key presses in one piece:
 /// neither a key nor a click of the user can come in between. `go_on` is asked right before.
 /// False when it said no.
-pub fn retype(n: usize, text: &str, go_on: impl Fn() -> bool) -> anyhow::Result<bool> {
+pub fn retype<G>(n: usize, text: &str, go_on: impl Fn() -> Option<G>) -> anyhow::Result<bool> {
     let mut keys = vec![backspace_inputs(n)];
     keys.extend(text_inputs(text));
     send_while(keys, std::time::Duration::ZERO, go_on)
@@ -85,15 +85,14 @@ pub fn retype(n: usize, text: &str, go_on: impl Fn() -> bool) -> anyhow::Result<
 
 /// Sends `keys` one after the other with `gap` between them, or all in one piece when it is
 /// zero. The records are ready by then, so nothing slow comes between `go_on` and its key.
-fn send_while(mut keys: Vec<Vec<INPUT>>, gap: std::time::Duration, go_on: impl Fn() -> bool) -> Result<bool> {
+fn send_while<G>(mut keys: Vec<Vec<INPUT>>, gap: std::time::Duration, go_on: impl Fn() -> Option<G>) -> Result<bool> {
     if gap.is_zero() {
         keys = vec![keys.concat()];
     }
     for records in keys {
-        if !go_on() {
-            return Ok(false);
-        }
+        let Some(turn) = go_on() else { return Ok(false) };
         send_as_text(records)?;
+        drop(turn);
         std::thread::sleep(gap);
     }
     Ok(true)
@@ -222,15 +221,17 @@ pub(crate) fn char_inputs(ch: char, scan: impl Fn(u16) -> i16, live: Live) -> Ve
 /// bursts of KEYEVENTF_UNICODE input. Only plain text can be put back, so with anything else
 /// on the clipboard (a picture, files, formatted text) `text` is typed instead. `go_on` is
 /// asked right before the keys. False when it said no.
-pub fn paste_text(text: &str, go_on: impl Fn() -> bool) -> anyhow::Result<bool> {
+pub fn paste_text<G>(text: &str, go_on: impl Fn() -> Option<G>) -> anyhow::Result<bool> {
     if !clipboard::formats()?.iter().all(|f| clipboard::PLAIN.contains(f)) {
         return type_text_keys(text, std::time::Duration::ZERO, go_on);
     }
     let previous = clipboard::get_text();
     clipboard::set_text(text)?;
-    let go = go_on();
+    let turn = go_on();
+    let go = turn.is_some();
     if go {
         press(VK_V.0, true, false, false)?;
+        drop(turn);
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
     if let Some(prev) = previous {
@@ -555,14 +556,14 @@ mod tests {
     #[test]
     fn slow_backspaces_stop_when_told_to() {
         let gap = std::time::Duration::ZERO;
-        assert_eq!(backspace_slow(5, gap, || false).unwrap(), 0);
-        assert_eq!(backspace_slow(0, gap, || true).unwrap(), 0);
+        assert_eq!(backspace_slow(5, gap, || None::<()>).unwrap(), 0);
+        assert_eq!(backspace_slow(0, gap, || Some(())).unwrap(), 0);
     }
 
     #[test]
     fn typing_stops_when_told_to() {
         for gap in [0, 1].map(std::time::Duration::from_millis) {
-            assert!(!type_text_keys("text", gap, || false).unwrap());
+            assert!(!type_text_keys("text", gap, || None::<()>).unwrap());
         }
     }
 
@@ -617,7 +618,7 @@ mod tests {
         let asked = std::cell::Cell::new(0);
         let twice = || {
             asked.set(asked.get() + 1);
-            asked.get() <= 2
+            (asked.get() <= 2).then_some(())
         };
         let keys = || vec![Vec::new(); 5];
         assert!(!send_while(keys(), std::time::Duration::from_millis(1), twice).unwrap());

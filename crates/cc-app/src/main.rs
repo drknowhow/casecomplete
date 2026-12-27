@@ -7,12 +7,13 @@
 //! happen on the engine's thread (`cc_engine::Engine`); UIA calls happen only on the
 //! orchestrator thread (which calls `cc_context::init_thread`).
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 mod autostart;
 mod desk;
@@ -36,7 +37,7 @@ use cc_ui::{ContextSnapshot, ModelInfo, UiCommand, UiServer, UiSettings, UiState
 use anyhow::Context;
 use cc_correct::{AutocorrectList, Checker, PersonalDictionary, Severity};
 use cc_engine::{Answer, Completion, Engine, Event, Status};
-use cc_hook::{HookEvent, ShadowBuffer, SwallowState};
+use cc_hook::{HookEvent, ShadowBuffer, SwallowState, Turn};
 use cc_overlay::{GhostStyle, Overlay};
 use cc_store::{Action, Landing, NewEvent, Outcome, Source, Store};
 use cc_tray::{Tray, TrayEvent, TrayState};
@@ -241,9 +242,9 @@ struct App {
     style_refreshed: Option<Instant>,
     last_tune: Option<Instant>,
     last_status: Option<Instant>,
-    /// Keys the hook swallowed during an injection, by number, replayed once the channel has
-    /// drained.
-    replay: Vec<(u64, char)>,
+    /// Keys the hook swallowed during an injection, each with its number and the window it was
+    /// typed into, replayed once the channel has drained.
+    replay: Vec<(char, u64, isize)>,
     replay_at: Option<Instant>,
     /// The number of the last captured character that came in; capture ends only when it is
     /// the hook's last one too.
@@ -259,7 +260,10 @@ struct App {
     /// the hook's count is higher, keys are still on their way to this thread.
     applied: u64,
     ghost: String,
+    /// It is on the screen, at least in part, and Tab takes it.
     ghost_visible: bool,
+    /// Ghosts on their way to the screen: their number, and how far into the suggestion they go.
+    pictures: VecDeque<(u64, usize)>,
     /// What the event being handled would hide the ghost for (`Trace`, `Gone`).
     hides: &'static str,
     /// What was typed along or accepted from the current completion, so that later tokens
@@ -369,6 +373,7 @@ impl App {
             applied: 0,
             ghost: String::new(),
             ghost_visible: false,
+            pictures: VecDeque::new(),
             hides: "other",
             consumed: String::new(),
             gen: 0,
@@ -454,7 +459,9 @@ impl App {
                     self.context_event = Some(id);
                 }
                 self.outcome(id, ended.outcome);
-                self.taken = (ended.outcome == Outcome::Accepted).then(|| Taken { event_id: id, since: self.desk.now(), place: ended.place });
+                if let Some((since, place)) = ended.taken {
+                    self.taken = Some(Taken { event_id: id, since, place });
+                }
             }
             Err(e) => log::warn!("store log failed: {e:#}"),
         }
@@ -594,6 +601,7 @@ impl App {
         }
         self.ghost.clear();
         self.ghost_visible = false;
+        self.pictures.clear();
         self.cancel.cancel();
         self.cancel = CancellationToken::new();
         // Tokens already on their way belong to the cancelled completion.
@@ -875,8 +883,18 @@ impl App {
         }
     }
 
-    /// Draws the ghost at the caret. False when there is no telling where that is.
+    /// The ghost is on the screen or on its way there.
+    fn on_show(&self) -> bool {
+        self.ghost_visible || !self.pictures.is_empty()
+    }
+
+    /// Draws the ghost at the caret; `look_at_pictures` tells when it is on the screen. False
+    /// when there is no telling where the caret is, or the focus went to another field.
     fn show_ghost(&mut self) -> bool {
+        if !self.on_show() && !self.same_field() {
+            log::debug!("the focus is in another field; the ghost is not drawn");
+            return false;
+        }
         let Some(rect) = self.desk.caret_rect() else {
             log::debug!("no caret rect; the ghost cannot be drawn");
             return false;
@@ -887,36 +905,54 @@ impl App {
         } else {
             self.style.font_px = (rect.h as f32 * 0.8).clamp(11.0, 40.0);
         }
-        self.desk.show_ghost(&self.ghost, rect.x + rect.w, rect.y, &self.style);
-        self.trace.say("shown", &self.last_exe, self.ghost.chars().count(), "");
-        if self.offer.drawn_after.is_none() {
-            self.offer.drawn_after = Some(self.since(self.last_key));
+        let number = self.desk.show_ghost(&self.ghost, rect.x + rect.w, rect.y, &self.style);
+        // The ghost is what is left of the suggestion, so both end at the same place.
+        self.pictures.push_back((number, self.offer.text.chars().count()));
+        true
+    }
+
+    /// Notes which ghosts have reached the screen. Only from then on does Tab take one, and only
+    /// as far as it is to be seen.
+    fn look_at_pictures(&mut self) {
+        if self.pictures.is_empty() {
+            return;
         }
-        if !self.ghost_visible {
+        let painted = self.desk.painted();
+        let failed = painted.failed > painted.shown && self.pictures.iter().any(|(n, _)| *n <= painted.failed);
+        while let Some((_, end)) = self.pictures.pop_front_if(|(n, _)| *n <= painted.shown) {
+            let after = painted.at.map_or(Duration::ZERO, |at| at.saturating_duration_since(self.last_key));
+            self.offer.seen(end, after);
+            self.trace.say("shown", &self.last_exe, self.ghost.chars().count(), "");
             self.ghost_visible = true;
             self.swallow.set_ghost_visible(true);
         }
-        true
+        if failed {
+            // The one before it is gone from the screen too.
+            self.cancel_ghost();
+        }
     }
 
     /// Tells, while keys go in, whether the caret can still be where it was after the last event
     /// handled: no key or click has reached an app since, the same window is in front, and no
     /// Alt or Win is held. Clicks and shortcuts go through while text keys are held.
-    fn steady(&self) -> impl Fn() -> bool {
-        let (swallow, desk, applied, window) = (self.swallow.clone(), self.desk.clone(), self.applied, self.last_window);
+    /// The answer holds for as long as the turn it returns lasts.
+    fn steady<'s>(&self, swallow: &'s SwallowState) -> impl Fn() -> Option<Turn<'s>> + 's {
+        let (desk, applied, window) = (self.desk.clone(), self.applied, self.last_window);
         move || {
+            let turn = swallow.turn();
             swallow.keep_hold();
-            swallow.passed() == applied && desk.foreground() == window && !desk.alt_or_win_held()
+            (swallow.passed() == applied && desk.foreground() == window && !desk.alt_or_win_held()).then_some(turn)
         }
     }
 
-    /// Whether the focus is still in the field that was last seen, as far as can be told. A page
-    /// can move it to another one by itself, without a key, a click or a new window.
+    /// Whether the focus is still in the field that was last seen, and that field may still be
+    /// typed in. A page can move it to another one by itself, without a key, a click or a new
+    /// window. A field that no longer says which it is does not count as the same.
     fn same_field(&self) -> bool {
-        self.desk.focus_info().is_none_or(|f| {
+        self.desk.focus_info().is_some_and(|f| {
             f.window == self.last_window
                 && f.hwnd == self.last_hwnd
-                && (f.element == 0 || self.last_element == 0 || f.element == self.last_element)
+                && (self.in_terminal || (f.is_editable && !f.is_password && f.element == self.last_element))
         })
     }
 
@@ -927,17 +963,21 @@ impl App {
 
     /// Types the ghost, or its next word unless `whole`. False when there is none.
     fn accept(&mut self, whole: bool) -> bool {
-        if self.ghost.is_empty() {
+        // Only what the user sees: the model may have written on since.
+        let seen: usize = self.ghost.chars().take(self.offer.in_view()).map(char::len_utf8).sum();
+        if seen == 0 {
             return false;
         }
         // Hide first so the hook stops swallowing Tab/Esc while the text goes in.
         self.desk.hide_overlay();
         self.ghost_visible = false;
+        self.pictures.clear();
         self.swallow.set_ghost_visible(false);
         // A key that reached the app after the Tab, or another window in front, would put the
         // text in the wrong place.
-        let steady = self.steady();
-        if !steady() || !self.swallow.begin_capture(self.applied) {
+        let swallow = self.swallow.clone();
+        let steady = self.steady(&swallow);
+        if steady().is_none() || !swallow.begin_capture(self.applied) {
             log::debug!("completion not inserted: typed ahead of it");
             self.trace.say("hidden", &self.last_exe, 0, self.hides);
             self.hides = "other";
@@ -953,12 +993,9 @@ impl App {
             self.resync_soon();
             return true;
         }
-        let text = if whole {
-            std::mem::take(&mut self.ghost)
-        } else {
-            let rest = self.ghost.split_off(ghost::next_word(&self.ghost));
-            std::mem::replace(&mut self.ghost, rest)
-        };
+        let end = if whole { seen } else { ghost::next_word(&self.ghost[..seen]) };
+        let rest = self.ghost.split_off(end);
+        let text = std::mem::replace(&mut self.ghost, rest);
         log::debug!("inject {} characters", text.chars().count());
         let how = accept_mode();
         let gap = if matches!(how, How::Keys) { self.key_gap() } else { Duration::ZERO };
@@ -976,7 +1013,7 @@ impl App {
         for c in text.chars() {
             self.shadow.push(c);
         }
-        self.offer.take(&text, self.shadow.text().chars().count());
+        self.offer.take(&text, self.shadow.text().chars().count(), self.desk.now());
         self.trace.say("taken", &self.last_exe, text.chars().count(), "");
         let more = !self.ghost.is_empty();
         if more {
@@ -1271,11 +1308,13 @@ impl App {
     fn replace_tail(&mut self, delete: &str, typed: &str) -> bool {
         let del = delete.chars().count();
         let passed = self.applied;
-        let steady = self.steady();
+        let swallow = self.swallow.clone();
+        let steady = self.steady(&swallow);
         // Ctrl, Alt or Win held would turn Backspace into delete-word or a shortcut. Ctrl+Alt+Z
         // (revert) is usually still being released here, so give the modifiers a moment.
         let wait_until = self.desk.now() + Duration::from_millis(500);
         while self.desk.shortcut_modifier_held() && self.swallow.passed() == passed && self.desk.now() < wait_until {
+            self.swallow.keep_hold();
             self.desk.sleep(Duration::from_millis(10));
         }
         // Hold the user's keys while the edit goes in. A key or click that already reached the
@@ -1286,7 +1325,13 @@ impl App {
         }
         // Let the boundary key that triggered us settle in the target before deleting behind it.
         self.desk.sleep(Duration::from_millis(fix_pre_delay_ms()));
-        if self.desk.shortcut_modifier_held() || !steady() {
+        if !self.same_field() {
+            self.dropped("edit", "the focus moved to another field");
+            self.end_capture();
+            self.resync_soon();
+            return false;
+        }
+        if self.desk.shortcut_modifier_held() || steady().is_none() {
             self.dropped("edit", "a shortcut key is held or the caret may have moved");
             self.end_capture();
             return false;
@@ -1296,7 +1341,7 @@ impl App {
             self.end_capture();
             return false;
         }
-        let result = self.type_edit(del, typed, steady);
+        let result = self.type_edit(del, typed, &steady);
         self.end_capture();
         match result {
             Ok(None) => {}
@@ -1331,22 +1376,22 @@ impl App {
 
     /// Presses Backspace `del` times and types `typed`, for as long as `steady` says so.
     /// Some(n) when it was stopped after n Backspaces, 0 being before anything changed.
-    fn type_edit(&self, del: usize, typed: &str, steady: impl Fn() -> bool) -> anyhow::Result<Option<usize>> {
+    fn type_edit<'t>(&self, del: usize, typed: &str, steady: desk::GoOn<'_, 't>) -> anyhow::Result<Option<usize>> {
         let mode = fix_inject_mode();
         if mode == "keys" && self.key_gap().is_zero() {
             // In one piece, so nothing can come between.
-            return Ok(if self.desk.retype(del, typed, &steady)? { None } else { Some(0) });
+            return Ok(if self.desk.retype(del, typed, steady)? { None } else { Some(0) });
         }
         let gap = Duration::from_millis(fix_key_gap_ms());
-        let deleted = self.desk.backspace(del, if mode == "fast" { Duration::ZERO } else { gap }, &steady)?;
-        if deleted < del || !steady() {
+        let deleted = self.desk.backspace(del, if mode == "fast" { Duration::ZERO } else { gap }, steady)?;
+        if deleted < del || steady().is_none() {
             return Ok(Some(deleted));
         }
         let done = match mode.as_str() {
-            "fast" => self.desk.type_text(typed, How::Unicode, Duration::ZERO, &steady),
-            "paste" => self.desk.type_text(typed, How::Paste, Duration::ZERO, &steady),
-            "slow" => self.desk.type_text(typed, How::Unicode, gap, &steady),
-            _ => self.desk.type_text(typed, How::Keys, gap, &steady),
+            "fast" => self.desk.type_text(typed, How::Unicode, Duration::ZERO, steady),
+            "paste" => self.desk.type_text(typed, How::Paste, Duration::ZERO, steady),
+            "slow" => self.desk.type_text(typed, How::Unicode, gap, steady),
+            _ => self.desk.type_text(typed, How::Keys, gap, steady),
         }?;
         Ok((!done).then_some(deleted))
     }
@@ -1485,22 +1530,39 @@ impl App {
         let keys = std::mem::take(&mut self.replay);
         log::debug!("replay {} keys", keys.len());
         let mut failed = false;
-        for (number, c) in keys {
-            if !self.swallow.claim(number) {
-                // The hook thread has typed it, because this one was stuck. It has said so
-                // with an event that has the field read again.
-                continue;
-            }
-            self.swallow.keep_hold();
+        let swallow = self.swallow.clone();
+        for (c, number, window) in keys {
+            swallow.keep_hold();
             let gap = self.key_gap();
-            let sent = match c {
-                '\u{8}' => self.desk.backspace(1, gap, &|| true).map(|_| ()),
-                _ => self.desk.type_text(c.encode_utf8(&mut [0; 4]), How::Keys, gap, &|| true).map(|_| ()),
+            let elsewhere = Cell::new(false);
+            let desk = self.desk.clone();
+            let mine = || {
+                let turn = swallow.turn();
+                // Not when the hook thread has typed it, because this one was stuck or something
+                // was about to overtake the key. It has said so with an event that has the
+                // field read again.
+                let mine = swallow.claim(&turn, number);
+                elsewhere.set(mine && desk.foreground() != window);
+                (mine && !elsewhere.get()).then_some(turn)
             };
-            if let Err(e) = sent {
-                log::warn!("a held key could not be typed: {e:#}");
-                failed = true;
-                continue;
+            let sent = match c {
+                '\u{8}' => self.desk.backspace(1, gap, &mine).map(|n| n == 1),
+                _ => self.desk.type_text(c.encode_utf8(&mut [0; 4]), How::Keys, gap, &mine),
+            };
+            if elsewhere.get() {
+                log::warn!("a held key was dropped: its window is no longer in front");
+            }
+            match sent {
+                Ok(true) => {}
+                Ok(false) => {
+                    failed |= elsewhere.get();
+                    continue;
+                }
+                Err(e) => {
+                    log::warn!("a held key could not be typed: {e:#}");
+                    failed = true;
+                    continue;
+                }
             }
             let ev = match c {
                 '\u{8}' => HookEvent::Backspace,
@@ -1514,7 +1576,13 @@ impl App {
         }
     }
 
+    /// The hook holds the keys that come after the one that asked for this.
     fn revert_fix(&mut self) {
+        self.undo_last_fix();
+        self.end_capture();
+    }
+
+    fn undo_last_fix(&mut self) {
         self.swallow.withdraw_undo();
         let Some(fix) = self.last_fix.take() else { return };
         self.cancel_ghost();
@@ -1569,12 +1637,12 @@ impl App {
         // program's keys, an event lost on the way.
         let unseen = seq > self.applied + 1;
         self.applied = self.applied.max(seq);
-        if let HookEvent::Captured(c, number) = ev {
+        if let HookEvent::Captured(c, number, window) = ev {
             // The hook swallowed it, so it is replayed even while paused, or after its capture
             // was given up. It comes after whatever was going in, so that can no longer be
             // undone with Backspace.
             self.captured_seen = self.captured_seen.max(number);
-            self.replay.push((number, c));
+            self.replay.push((c, number, window));
             self.replay_at.get_or_insert(self.desk.now());
             self.capture_turns = 0;
             self.last_fix = None;
@@ -1586,6 +1654,9 @@ impl App {
             return;
         }
         if !self.active() {
+            if ev == HookEvent::RevertRequested {
+                self.end_capture();
+            }
             // Keys typed while paused are not tracked, so the shadow no longer matches.
             self.planned = None;
             self.cancel_ghost();
@@ -1603,13 +1674,6 @@ impl App {
         }
         if self.last_fix.is_some() && !modifier_only && ev != HookEvent::RevertRequested {
             self.withdraw_undo();
-        }
-        if ev == HookEvent::Other(VK_Z) {
-            // Ctrl+Z, since a plain z is a character: it takes back what went in last.
-            let len = self.shadow.text().chars().count();
-            if self.taken.as_ref().is_some_and(|taken| taken.place.end == len) {
-                self.take_undone();
-            }
         }
         match ev {
             HookEvent::Char(c) => {
@@ -1631,7 +1695,7 @@ impl App {
                         self.ask_ahead();
                     }
                 }
-                if self.ghost_visible && self.ghost.starts_with(c) {
+                if self.on_show() && self.ghost.starts_with(c) {
                     self.ghost.remove(0);
                     self.consumed.push(c);
                     self.offer.typed_along();
@@ -1677,6 +1741,16 @@ impl App {
             HookEvent::Left | HookEvent::Right | HookEvent::Nav | HookEvent::Other(_) => self.resync_soon(),
             HookEvent::RevertRequested => self.revert_fix(),
             HookEvent::Click | HookEvent::Unseen => self.resync_soon(),
+            HookEvent::AppUndo => {
+                // Takes back what went in last: the text just taken, if nothing came after it.
+                let len = self.shadow.text().chars().count();
+                let last = self.offer.taken_up_to(len);
+                self.cancel_ghost();
+                if last || self.taken.as_ref().is_some_and(|taken| taken.place.end == len) {
+                    self.take_undone();
+                }
+                self.resync_soon();
+            }
             HookEvent::Captured(..) | HookEvent::Wheel => {}
         }
     }
@@ -1745,7 +1819,7 @@ impl App {
                 self.cancel_ghost();
                 return;
             }
-        } else if !self.ghost_visible {
+        } else if !self.on_show() {
             self.ghost = ghost;
             return; // not enough evidence yet; keep accumulating silently
         }
@@ -1777,7 +1851,7 @@ impl App {
                 } else {
                     // Short completions never reached the 3-token gate; show them now. One that
                     // cannot be drawn is no suggestion: Tab must not take it.
-                    if !self.ghost_visible && !self.show_ghost() {
+                    if !self.on_show() && !self.show_ghost() {
                         self.cancel_ghost();
                         return;
                     }
@@ -2002,8 +2076,9 @@ impl App {
             self.outcome(fix.event_id, Outcome::Kept);
         }
         self.taken.take_if(|taken| taken.settled(now));
+        self.look_at_pictures();
         // Another window can come to the front without any key or click.
-        if (self.ghost_visible || self.last_fix.is_some()) && self.desk.foreground() != self.last_window {
+        if (self.on_show() || self.last_fix.is_some()) && self.desk.foreground() != self.last_window {
             self.leave_field();
         }
         if due(now, self.last_status, STATUS_EVERY) {
@@ -2253,15 +2328,15 @@ fn start() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Types keys that the hook thread held while the main loop was stuck, on that thread.
+/// Types held keys on the hook thread, when the main loop cannot in time.
 fn give_back(keys: &str) {
-    // Slowly for apps that lose keys in a burst, but not so many that Windows drops the hook.
-    let gap = if keys.chars().count() <= 20 { fix_key_gap_ms().min(12) } else { 0 };
-    let gap = Duration::from_millis(gap);
+    // With a gap for apps that lose keys in a burst, but a tenth of a second in all: Windows
+    // does not wait longer than 300 ms for the hook.
+    let gap = Duration::from_millis(fix_key_gap_ms().min(100 / keys.chars().count().max(1) as u64));
     for c in keys.chars() {
         let sent = match c {
-            '\u{8}' => cc_inject::backspace_slow(1, gap, || true).map(|_| ()),
-            _ => cc_inject::type_text_keys(c.encode_utf8(&mut [0; 4]), gap, || true).map(|_| ()),
+            '\u{8}' => cc_inject::backspace_slow(1, gap, || Some(())).map(|_| ()),
+            _ => cc_inject::type_text_keys(c.encode_utf8(&mut [0; 4]), gap, || Some(())).map(|_| ()),
         };
         if let Err(e) = sent {
             log::warn!("a held key could not be typed: {e:#}");
@@ -2307,8 +2382,6 @@ fn inject_settle(chars: usize) -> Duration {
     });
     Duration::from_millis((chars as u64 * per).max(100))
 }
-
-const VK_Z: u32 = 0x5A;
 
 /// Shift/Ctrl/Alt/Win/CapsLock presses carry no text and must not trigger a resync.
 fn is_modifier_vk(vk: u32) -> bool {
