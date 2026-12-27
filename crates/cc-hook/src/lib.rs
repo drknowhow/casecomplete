@@ -971,6 +971,8 @@ fn with_router<T>(f: impl FnOnce(&Router) -> T) -> Option<T> {
 /// Answers the hook for the keys that another thread is sending, from inside a call of the hook.
 /// No event of the user comes in meanwhile: Windows waits for this call.
 fn answer_the_hook() {
+    #[cfg(test)]
+    tests::WAITS.fetch_add(1, Ordering::SeqCst);
     let mut msg = MSG::default();
     // SAFETY: plain Win32 call; it runs the hook procedures and leaves the queue as it is.
     let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE) };
@@ -1230,6 +1232,9 @@ fn translate(vk: u32, scan: u32) -> Typed {
 mod tests {
     use super::*;
     use HookEvent as E;
+
+    /// How often the hook thread waited for a turn of the orchestrator.
+    pub(super) static WAITS: AtomicU64 = AtomicU64::new(0);
 
     // ---- decide ----
 
@@ -2260,8 +2265,9 @@ mod tests {
         std::env::set_var("CC_ACCEPT_INJECTED", "1");
         let (tx, _rx) = crossbeam_channel::unbounded();
         let swallow = Arc::new(SwallowState::default());
-        let _handle = start(tx, swallow.clone(), |keys, _| {
-            cc_inject::type_text_keys(keys, std::time::Duration::from_millis(12), || Some(())).unwrap();
+        let _handle = start(tx, swallow.clone(), |keys, window| {
+            let still = || (front_window() == window).then_some(());
+            cc_inject::type_text_keys(keys, std::time::Duration::from_millis(12), still).unwrap();
         })
         .unwrap();
         let fields = Fields::open();
@@ -2286,35 +2292,48 @@ mod tests {
         fields.pump(100);
         assert_eq!((fields.text(0), fields.text(1)), ("xaab".into(), "b".into()), "a went where it was typed");
         // The same while another thread types, as the main loop of the app does. The click waits
-        // for the key that is just going in, and the keys after that one stay out.
+        // for what is just going in, and the keys after that stay out. In every other round
+        // that is one edit, and the click comes right after it has begun.
         const DIGITS: &str = "0123456789";
-        let mut stopped = 0;
-        for round in 0..20 {
+        let window = fields.window.0 as isize;
+        let (mut stopped, mut waited) = (0, 0);
+        for round in 0..20u64 {
             fields.clear();
             hold();
             fields.key(a);
             fields.pump(20);
+            let one_edit = round % 2 == 0;
+            let gap = std::time::Duration::from_millis(if one_edit { 0 } else { 2 });
+            let (begun, begins) = mpsc::channel();
             let sender = std::thread::spawn({
                 let (swallow, seen) = (swallow.clone(), swallow.passed());
                 move || {
                     let go_on = || {
                         let turn = swallow.turn();
-                        (swallow.passed() == seen).then_some(turn)
+                        let _ = begun.send(());
+                        (swallow.passed() == seen && front_window() == window).then_some(turn)
                     };
-                    cc_inject::type_text_keys(DIGITS, std::time::Duration::from_millis(2), go_on).unwrap()
+                    cc_inject::type_text_keys(DIGITS, gap, go_on).unwrap()
                 }
             });
-            std::thread::sleep(std::time::Duration::from_millis(round % 10 * 2));
+            begins.recv().unwrap();
+            if !one_edit {
+                std::thread::sleep(std::time::Duration::from_millis(round));
+            }
+            let before = WAITS.load(Ordering::SeqCst);
             fields.click(1);
+            waited += u32::from(WAITS.load(Ordering::SeqCst) > before);
             stopped += u32::from(!sender.join().unwrap());
             fields.key(b);
             fields.pump(60);
             let first = fields.text(0);
             let digits = first.strip_suffix('a').unwrap_or_else(|| panic!("round {round}: {first:?}"));
-            assert!(DIGITS.starts_with(digits), "round {round}: {first:?}");
+            assert!(DIGITS.starts_with(digits) && (!one_edit || digits == DIGITS), "round {round}: {first:?}");
             assert_eq!(fields.text(1), "b", "round {round}");
         }
-        assert!(stopped > 3, "only {stopped} clicks came while keys went in");
+        println!("{waited} clicks waited for a key, {stopped} stopped the typing");
+        assert!(waited > 0, "no click came while a key went in");
+        assert!(stopped > 0, "no click came between two keys");
     }
 
     /// The keys are sent from inside the timer, on the thread that also has to answer the hook
