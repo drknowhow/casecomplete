@@ -44,7 +44,7 @@ fn shows(window: HWND, file: &str) -> bool {
 fn text(field: HWND) -> String {
     let mut buf = vec![0u16; 4096];
     let n = unsafe { SendMessageW(field, WM_GETTEXT, WPARAM(buf.len()), LPARAM(buf.as_mut_ptr() as isize)) };
-    String::from_utf16_lossy(&buf[..n.0 as usize]).replace("\r\n", "\n").replace('\r', "\n")
+    String::from_utf16_lossy(&buf[..n.0 as usize])
 }
 
 /// Letters missing or different, by the longest part both have in common.
@@ -144,8 +144,8 @@ fn main() -> anyhow::Result<()> {
         anyhow::ensure!(cc_inject::type_text_keys(text, ms(gap), there)?, "another window or tab came to the front");
         Ok(())
     };
-    let put = |delete: &str, text: &str| -> anyhow::Result<()> {
-        let put = cc_inject::put(delete, text, there);
+    let put = |text: &str| -> anyhow::Result<()> {
+        let put = cc_inject::put(field.0 as isize, text, there);
         anyhow::ensure!(put == Some(Put::In), "a word did not go in: {put:?}");
         Ok(())
     };
@@ -180,7 +180,7 @@ fn main() -> anyhow::Result<()> {
                                 continue;
                             }
                             let since = Instant::now();
-                            put("", word)?;
+                            put(word)?;
                             puts.push(since.elapsed());
                             std::thread::sleep(ms(30));
                         }
@@ -197,20 +197,19 @@ fn main() -> anyhow::Result<()> {
                     println!("{way}: {got:?}");
                     continue;
                 }
-                // Then a fix behind a space and one behind Enter, and the user types on at once.
+                // Then a fix, which goes in key by key, and the user types on at once.
                 if matches!(how, Way::WordsWithout) {
-                    put("dinner ", "dinners ")?;
-                    keys("so thhe\n", 12)?;
-                    std::thread::sleep(ms(30));
-                    put("thhe\n", "the\n")?;
-                    keys("still ", 12)?;
+                    let (delete, typed) = ("dinner ", "dinners still ");
+                    let gone = cc_inject::backspace_slow(delete.len(), ms(12), there)?;
+                    anyhow::ensure!(gone == delete.len(), "another window or tab came to the front");
+                    keys(typed, 12)?;
                     std::thread::sleep(ms(300));
-                    look(&format!("{TEXT}dinners so thhe\nthe\nstill "))?;
-                    let want = format!("{}dinners so the\nstill ", TEXT.strip_suffix("dinner ").unwrap());
+                    look(&format!("{TEXT}{typed}"))?;
+                    let want = format!("{}{typed}", TEXT.strip_suffix(delete).unwrap());
                     let bad = wrong(&want, &ours.borrow());
                     fixes += bad;
                     if bad > 0 {
-                        println!("{way}, after two fixes: {:?}", ours.borrow());
+                        println!("{way}, after a fix: {:?}", ours.borrow());
                     }
                 }
             }
@@ -223,7 +222,7 @@ fn main() -> anyhow::Result<()> {
     puts.sort();
     if let Some(slowest) = puts.last() {
         println!("{} words without keys: half within {:.1?}, the slowest {slowest:.1?}", puts.len(), puts[puts.len() / 2]);
-        println!("words without keys, after two fixes: {fixes} letters wrong");
+        println!("a fix with keys after them: {fixes} letters wrong");
     }
     if done.is_ok() {
         clear()?;

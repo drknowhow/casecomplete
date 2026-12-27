@@ -47,9 +47,9 @@ pub trait Desk {
     /// Deletes `delete` characters and types `text`, at once unless it is long. None when it is
     /// in, else after how many Backspaces it was stopped.
     fn retype<'t>(&self, delete: usize, text: &str, go_on: GoOn<'_, 't>) -> Result<Option<usize>>;
-    /// Puts `text` in the place of `delete`, which stands right before the caret, in one go and
-    /// without keys. None for a field that takes only keys.
-    fn put<'t>(&self, delete: &str, text: &str, go_on: GoOn<'_, 't>) -> Option<Put>;
+    /// Puts `text` in at the caret of `control`, in one go and without keys. That overtakes keys
+    /// which have not arrived yet. None for a control that takes only keys.
+    fn put<'t>(&self, control: isize, text: &str, go_on: GoOn<'_, 't>) -> Option<Put>;
     /// Returns how many Backspaces went in.
     fn backspace<'t>(&self, n: usize, gap: Duration, go_on: GoOn<'_, 't>) -> Result<usize>;
     /// False when it was stopped.
@@ -128,8 +128,8 @@ impl Desk for Windows {
     fn retype<'t>(&self, delete: usize, text: &str, go_on: GoOn<'_, 't>) -> Result<Option<usize>> {
         cc_inject::retype(delete, text, go_on)
     }
-    fn put<'t>(&self, delete: &str, text: &str, go_on: GoOn<'_, 't>) -> Option<Put> {
-        cc_inject::put(delete, text, go_on)
+    fn put<'t>(&self, control: isize, text: &str, go_on: GoOn<'_, 't>) -> Option<Put> {
+        cc_inject::put(control, text, go_on)
     }
     fn backspace<'t>(&self, n: usize, gap: Duration, go_on: GoOn<'_, 't>) -> Result<usize> {
         cc_inject::backspace_slow(n, gap, go_on)
