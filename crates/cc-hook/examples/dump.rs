@@ -6,8 +6,8 @@
 //! cargo run -p cc-hook --example dump -- --revert  # revert window open: Left/Backspace swallowed -> RevertRequested
 //! ```
 //!
-//! Ctrl+Alt+Z is always swallowed and reported as `RevertRequested`. Key-ups and injected
-//! input are never reported. Focus any other window and type; events appear here, each
+//! With --revert Ctrl+Alt+Z is swallowed too. Key-ups are never reported, and another program's
+//! keys only as `Unseen`. Focus any other window and type; events appear here, each
 //! with the number of keys and clicks that had reached the app.
 
 use std::sync::Arc;
@@ -27,10 +27,10 @@ fn main() -> anyhow::Result<()> {
     let swallow = Arc::new(SwallowState::default());
     swallow.set_ghost_visible(ghost);
     if revert {
-        swallow.set_revert_until(now_ms() + RUN_FOR.as_millis() as u64);
+        swallow.offer_undo(now_ms() + RUN_FOR.as_millis() as u64);
     }
 
-    let handle = start(tx, swallow.clone())?;
+    let handle = start(tx, swallow.clone(), |_| {})?;
     println!(
         "cc-hook dump: running for {}s (ghost_visible={ghost}, revert_window={revert}). Type in another window.",
         RUN_FOR.as_secs()

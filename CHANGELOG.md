@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.6 (unreleased)
+
+- When Windows silently stops telling the app about your keys, which it does to a program that once answered too slowly, the app notices within about two seconds of typing and reconnects. Until now fixes and suggestions stayed off until a restart
+- Ctrl+Alt+Z goes to the program you are in when there is no fix to undo, and also while CaseComplete is paused. On keyboard layouts where AltGr+Z types a letter, such as Polish, it types that letter
+- A grey suggestion goes away when you turn the mouse wheel or when another program types something, instead of staying over other text
+- After another program has typed into your field, the field is read again at once, not only after your next key
+- Tab no longer puts a suggestion into another field when a web page has moved the cursor there by itself
+- If the app gets stuck while it holds your keys during a fix, they are typed after about a second, in order and once
+- Letters that another program uses to steer the pointer while Caps Lock is held are not taken for typed text, if that program holds a mutex named `Local\CapsLockPointerKeys`
+- A suggestion counts as shown only when it was really drawn, and one you take while it is still being written now counts as taken. The time from key to suggestion is measured up to the moment it appears
+- What became of suggestions is counted apart: taken, typed by you, taken and deleted again, ignored, and unknown. Only the words you took count as characters saved. Numbers from before this version stay as they were counted then
+- The tray counts only fixes known to have stayed as kept
+- The main loop is now tested as a whole, with simulated typing, windows and clock
+
 ## 0.1.5 (2026-12-26)
 
 - The app starts when Windows itself has been running for less than a day. It used to quit without a word (#4)
