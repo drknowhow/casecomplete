@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use anyhow::Result;
 use cc_context::{FocusInfo, Rect};
 use cc_hook::{next_word, Press, Router, Turn, Typed};
+use cc_inject::Gap;
 use cc_overlay::Painted;
 
 use super::*;
@@ -348,25 +349,27 @@ impl Desk for Sim {
         }
         Ok(None)
     }
-    fn backspace<'t>(&self, n: usize, gap: Duration, go_on: GoOn<'_, 't>) -> Result<usize> {
+    fn backspace<'t>(&self, n: usize, gap: Gap, go_on: GoOn<'_, 't>) -> Result<usize> {
         for done in 0..n {
             let Some(turn) = go_on() else { return Ok(done) };
+            let changes = !self.fields.borrow()[self.focus.get()].text.is_empty();
             self.send(turn, || self.reach_app(Plain(BACK)));
-            self.pass(gap);
+            let (arrived, never) = gap.lasts();
+            self.pass(if changes { arrived } else { never });
             self.typed_for_user(n);
             self.happens(When::Typed);
         }
         Ok(n)
     }
-    fn type_text<'t>(&self, text: &str, _how: How, gap: Duration, go_on: GoOn<'_, 't>) -> Result<bool> {
+    fn type_text<'t>(&self, text: &str, _how: How, gap: Gap, go_on: GoOn<'_, 't>) -> Result<bool> {
         let key = |c| self.reach_app(if c == '\n' { Plain(ENTER) } else { Char(c) });
-        let pieces = if gap.is_zero() { cc_inject::pieces(text) } else { text.split_inclusive(|_| true).collect() };
+        let pieces = if gap.is_none() { cc_inject::pieces(text) } else { text.split_inclusive(|_| true).collect() };
         for piece in pieces {
             let Some(turn) = go_on() else { return Ok(false) };
             self.send(turn, || piece.chars().for_each(key));
             self.typed_for_user(text.chars().count());
-            if !gap.is_zero() {
-                self.pass(gap);
+            if !gap.is_none() {
+                self.pass(gap.lasts().0);
                 self.happens(When::Typed);
             }
         }
@@ -660,6 +663,19 @@ fn keys_typed_while_a_fix_goes_in_come_after_it() {
             assert!(text.starts_with("so the cta "), "{} {when:?}: {text:?}", app.exe);
         }
     }
+}
+
+#[test]
+fn backspace_held_down_in_an_empty_field_does_not_hold_the_app_up() {
+    let mut s = scene(vec![notepad()]);
+    s.types("so thhe");
+    s.meanwhile(When::Typed, |sim| (0..40).for_each(|_| sim.press(Plain(BACK))));
+    let since = s.sim.now();
+    s.types(" ");
+    s.wait(300);
+    let took = s.sim.now() - since;
+    assert_eq!(s.sim.text(0), "");
+    assert!(took < Duration::from_millis(1500), "{took:?}");
 }
 
 #[test]
