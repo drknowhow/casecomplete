@@ -7,7 +7,7 @@
 - A grey suggestion goes away when you turn the mouse wheel or when another program types something, instead of staying over other text
 - After another program has typed into your field, the field is read again at once, not only after your next key
 - A fix, its undo and a suggestion go only into the field they were made for, also when a web page has moved the cursor to another field of the same window by itself
-- Keys you type while a fix goes in stay in order with a click, a caret key or a shortcut that follows at once, and go where you typed them. If another window comes to the front by itself in that moment, they are dropped instead of typed there
+- Keys you type while a fix or a suggestion goes in stay in order with a click, a caret key, a shortcut or a Tab that follows at once, and go where you typed them. If another window comes to the front by itself in that moment, they are dropped instead of typed there
 - If the app gets stuck while it holds your keys during a fix, they are typed after about a second, in order and once
 - Pressing Backspace twice at once after a fix undoes it and then deletes a character. The second press used to be lost
 - Tab takes only the part of a suggestion that is on the screen, and is an ordinary Tab as long as nothing is

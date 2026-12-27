@@ -92,6 +92,9 @@ struct Sim {
     /// The app is sending a key. What the user does waits for that: the hook lets it in first.
     sending: Cell<bool>,
     waiting: RefCell<Vec<Happening>>,
+    /// What the user did: the key, None for the mouse, and the ghost that was on the screen
+    /// when the app swallowed that key.
+    log: RefCell<Vec<(Option<Key>, Option<String>)>>,
     requests: RefCell<Vec<u64>>,
     /// The model's view of a word, for every question.
     opinion: RefCell<Vec<(String, f32)>>,
@@ -141,7 +144,10 @@ impl Sim {
         self.router.follow(vk, true, now);
         let press = Press { vk, ctrl, alt, win: false, shift, window: self.foreground(), now };
         let typed = || if let Char(c) = key { Typed::Text(c.into()) } else { Typed::Nothing };
-        if !self.router.press(press, || self.pointer_keys.get(), typed) {
+        let ghost = self.ghost.borrow().clone();
+        let swallowed = self.router.press(press, || self.pointer_keys.get(), typed);
+        self.log.borrow_mut().push((Some(key), ghost.filter(|_| swallowed)));
+        if !swallowed {
             self.reach_app(key);
         }
         self.router.follow(vk, false, now);
@@ -154,7 +160,13 @@ impl Sim {
             return;
         }
         self.router.click(self.foreground());
+        self.log.borrow_mut().push((None, None));
         self.focus.set(field);
+    }
+
+    fn wheel(&self) {
+        self.router.wheel();
+        self.log.borrow_mut().push((None, None));
     }
 
     /// The picture on its way reaches the screen.
@@ -370,6 +382,7 @@ fn scene(fields: Vec<Field>) -> Scene {
         on_its_way: RefCell::default(),
         sending: Cell::new(false),
         waiting: RefCell::default(),
+        log: RefCell::default(),
         painted: Cell::default(),
         requests: RefCell::default(),
         opinion: RefCell::default(),
@@ -789,6 +802,41 @@ fn tab_takes_what_was_on_the_screen_when_it_was_pressed() {
 }
 
 #[test]
+fn keys_typed_while_a_word_goes_in_come_before_the_rest_of_the_suggestion() {
+    for (typed, text) in [('f', "the quick brown fox jumps"), ('x', "the quick brown x")] {
+        let mut s = scene(vec![editor()]);
+        s.types("the quick ");
+        s.suggests("brown fox jumps");
+        s.done("brown fox jumps");
+        s.meanwhile(When::Focus, move |sim| sim.press(Char(typed)));
+        s.sim.press(Ctrl(TAB));
+        s.turn();
+        assert_eq!(s.ghost().as_deref(), Some("fox jumps"));
+        s.sim.press(Plain(TAB));
+        s.wait(500);
+        assert_eq!(s.sim.text(0), text);
+    }
+}
+
+#[test]
+fn a_ghost_typed_to_its_end_before_it_was_painted_does_not_stay() {
+    for painted_before in [true, false] {
+        let mut s = scene(vec![editor()]);
+        s.sim.screen.set(Screen::Slow);
+        s.types("the quic");
+        s.suggests("quick");
+        s.done("quick");
+        if painted_before {
+            s.sim.paint();
+        }
+        s.press(Char('k'));
+        s.sim.paint();
+        assert_eq!(s.ghost(), None, "painted before the key: {painted_before}");
+        assert_eq!(s.counts(), [u64::from(painted_before), 0, u64::from(painted_before), 0, 0]);
+    }
+}
+
+#[test]
 fn a_ghost_painted_just_before_a_key_was_shown() {
     let mut s = scene(vec![editor()]);
     s.sim.screen.set(Screen::Slow);
@@ -808,7 +856,7 @@ fn a_ghost_painted_after_the_wheel_was_turned_does_not_arm_tab() {
     s.sim.screen.set(Screen::Slow);
     s.types("the quick ");
     s.suggests("brown fox jumps");
-    s.sim.router.wheel();
+    s.sim.wheel();
     s.sim.paint();
     s.app.tick();
     s.press(Plain(TAB));
@@ -902,7 +950,7 @@ fn passed_over_typed_and_unknown_are_counted_apart() {
     s.types("brown cow ");
     assert_eq!(s.counts(), [3, 0, 1, 0, 2], "typed");
     offer(&mut s);
-    s.sim.router.wheel();
+    s.sim.wheel();
     s.wait(60);
     assert_eq!((s.ghost(), s.counts()), (None, [4, 0, 1, 0, 2]), "the text moved away under it");
     s.types("x ");
@@ -935,6 +983,17 @@ fn text_taken_and_deleted_again_counts_as_undone() {
     s.wait(11_000);
     (0..12).for_each(|_| s.press(Plain(BACK)));
     assert_eq!(s.counts(), [3, 1, 0, 2, 0], "later it is ordinary editing");
+    // Also when the rest of the suggestion was on show all the time.
+    for undo in [Ctrl(Z), Plain(BACK)] {
+        let mut s = scene(vec![editor()]);
+        s.types("the quick ");
+        s.suggests("brown fox jumps");
+        s.press(Ctrl(TAB));
+        s.wait(11_000);
+        assert!(s.ghost().is_some());
+        (0..6).for_each(|_| s.press(undo));
+        assert_eq!(s.counts(), [1, 1, 0, 0, 0], "{undo:?}");
+    }
 }
 
 #[test]
@@ -982,7 +1041,7 @@ fn a_page_that_moves_the_focus_by_itself_does_not_get_the_suggestion() {
 fn the_wheel_does_not_take_the_undo_away() {
     let mut s = scene(vec![editor()]);
     s.types("so thhe ");
-    s.sim.router.wheel();
+    s.sim.wheel();
     s.press(Plain(BACK));
     assert_eq!(s.sim.text(0), "so thhe ");
 }
@@ -1052,7 +1111,7 @@ fn no_key_is_lost_doubled_or_misplaced(seeds: std::ops::Range<u64>) {
                         s.sim.click(at);
                     }
                 }
-                2 => s.sim.router.wheel(),
+                2 => s.sim.wheel(),
                 3 => {
                     s.wait(200);
                     if !s.sim.requests.borrow().is_empty() {
@@ -1080,19 +1139,190 @@ fn no_key_is_lost_doubled_or_misplaced(seeds: std::ops::Range<u64>) {
 /// In parts, which run side by side.
 #[test]
 fn no_key_is_lost_doubled_or_misplaced_1() {
-    no_key_is_lost_doubled_or_misplaced(1..16);
+    no_key_is_lost_doubled_or_misplaced(1..7);
 }
 #[test]
 fn no_key_is_lost_doubled_or_misplaced_2() {
-    no_key_is_lost_doubled_or_misplaced(16..31);
+    no_key_is_lost_doubled_or_misplaced(7..13);
 }
 #[test]
 fn no_key_is_lost_doubled_or_misplaced_3() {
-    no_key_is_lost_doubled_or_misplaced(31..46);
+    no_key_is_lost_doubled_or_misplaced(13..19);
 }
 #[test]
 fn no_key_is_lost_doubled_or_misplaced_4() {
-    no_key_is_lost_doubled_or_misplaced(46..61);
+    no_key_is_lost_doubled_or_misplaced(19..25);
+}
+#[test]
+fn no_key_is_lost_doubled_or_misplaced_5() {
+    no_key_is_lost_doubled_or_misplaced(25..31);
+}
+#[test]
+fn no_key_is_lost_doubled_or_misplaced_6() {
+    no_key_is_lost_doubled_or_misplaced(31..37);
+}
+#[test]
+fn no_key_is_lost_doubled_or_misplaced_7() {
+    no_key_is_lost_doubled_or_misplaced(37..43);
+}
+#[test]
+fn no_key_is_lost_doubled_or_misplaced_8() {
+    no_key_is_lost_doubled_or_misplaced(43..49);
+}
+#[test]
+fn no_key_is_lost_doubled_or_misplaced_9() {
+    no_key_is_lost_doubled_or_misplaced(49..55);
+}
+#[test]
+fn no_key_is_lost_doubled_or_misplaced_10() {
+    no_key_is_lost_doubled_or_misplaced(55..61);
+}
+
+/// What the field may hold after what the user did since it held `text`, while `PHRASE` was
+/// suggested. The app may decline a Tab it swallowed; then the suggestion is over. Where it
+/// types key by key (`slowly`), a click or a shortcut may stop it half way.
+const PHRASE: &str = "brown fox jumps";
+fn outcomes(text: String, log: &[(Option<Key>, Option<String>)], slowly: bool) -> Vec<String> {
+    // The text, and how much of the suggestion stands in it as long as that is on offer.
+    let mut all = vec![(text, Some(0))];
+    for (i, (key, ghost)) in log.iter().enumerate() {
+        let stopped = slowly && log[i + 1..].iter().any(|(key, _)| !matches!(key, Some(Char(_))));
+        let mut taken = Vec::new();
+        for (text, used) in &mut all {
+            let rest = used.map_or("", |used| &PHRASE[used..]);
+            match key {
+                Some(Char(c)) => {
+                    text.push(*c);
+                    *used = used.filter(|_| rest.starts_with(*c)).map(|used| used + 1);
+                }
+                Some(Plain(TAB) | Ctrl(TAB)) if ghost.is_some() && !rest.is_empty() => {
+                    let end = if *key == Some(Plain(TAB)) { rest.len() } else { ghost::next_word(rest) };
+                    taken.push((format!("{text}{}", &rest[..end]), used.map(|used| used + end)));
+                    if stopped {
+                        taken.extend((1..end).map(|part| (format!("{text}{}", &rest[..part]), None)));
+                    }
+                    *used = None;
+                }
+                Some(Plain(TAB)) if ghost.is_none() => {
+                    text.push('\t');
+                    *used = None;
+                }
+                _ => *used = None,
+            }
+        }
+        all.append(&mut taken);
+    }
+    all.into_iter().map(|(text, _)| text).collect()
+}
+
+/// The user types along with a suggestion, or something else, and takes it or a word of it,
+/// all of that also while the app is busy and before the ghost is on the screen. What is taken
+/// goes in where it was offered, whole and once, or not at all.
+fn a_suggestion_goes_in_where_it_was_offered(seeds: std::ops::Range<u64>) {
+    let (mut taken, mut swallowed) = (0, 0);
+    for seed in seeds {
+        let mut dice = Dice(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(seed));
+        let mut s = scene(vec![editor()]);
+        let slowly = seed % 2 == 0;
+        if slowly {
+            s.app.bursts_fail.insert("code.exe".into());
+        }
+        for round in 0..20 {
+            s.sim.screen.set(Screen::Works);
+            s.types("\nthe quick ");
+            s.wait(400);
+            let before = s.sim.text(0);
+            s.sim.screen.set(if dice.roll(3) == 0 { Screen::Slow } else { Screen::Works });
+            s.suggests(PHRASE);
+            if dice.roll(2) == 0 {
+                s.done(PHRASE);
+            }
+            s.sim.log.borrow_mut().clear();
+            let mut next = 0;
+            for _ in 0..2 + dice.roll(5) {
+                let mut along = |n: usize| {
+                    let c = PHRASE[next.min(PHRASE.len() - 1)..].chars().next().unwrap();
+                    next += n;
+                    Char(c)
+                };
+                let key = match dice.roll(12) {
+                    0..4 => Some(along(1)),
+                    4 => Some(Char('x')),
+                    5 | 6 => Some(Plain(TAB)),
+                    7..10 => {
+                        let rest = &PHRASE[next.min(PHRASE.len())..];
+                        next += ghost::next_word(rest);
+                        Some(Ctrl(TAB))
+                    }
+                    10 => Some(Plain(ESC)),
+                    _ => None,
+                };
+                let wheel = dice.roll(2) == 0;
+                let act = move |sim: &Sim| match key {
+                    Some(key) => sim.press(key),
+                    None if wheel => sim.wheel(),
+                    None => sim.click(0),
+                };
+                if dice.roll(3) == 0 {
+                    let when = [When::Focus, When::Read, When::Sleep, When::Send, When::Typed][dice.roll(5) as usize];
+                    s.meanwhile(when, act);
+                } else {
+                    act(&s.sim);
+                }
+                if dice.roll(3) == 0 {
+                    s.sim.paint();
+                }
+                (0..dice.roll(4)).for_each(|_| s.turn());
+            }
+            s.sim.meanwhile.borrow_mut().clear();
+            s.wait(600);
+            s.sim.paint();
+            s.wait(60);
+            let log = s.sim.log.borrow().clone();
+            let text = s.sim.text(0);
+            let possible = outcomes(before.clone(), &log, slowly);
+            let at = format!("seed {seed}, round {round}: {log:?}");
+            assert!(possible.contains(&text), "{at}\n{text:?} is none of {possible:?}");
+            let visible = Some(s.app.ghost.clone()).filter(|_| s.app.ghost_visible);
+            assert_eq!(s.ghost(), visible, "{at}");
+            taken += u32::from(text != possible[0]);
+            swallowed += u32::from(possible.len() > 1);
+        }
+    }
+    assert!(taken * 3 >= swallowed * 2 && taken > 15, "{taken} of {swallowed} taken");
+}
+
+#[test]
+fn a_suggestion_goes_in_where_it_was_offered_1() {
+    a_suggestion_goes_in_where_it_was_offered(1..6);
+}
+#[test]
+fn a_suggestion_goes_in_where_it_was_offered_2() {
+    a_suggestion_goes_in_where_it_was_offered(6..11);
+}
+#[test]
+fn a_suggestion_goes_in_where_it_was_offered_3() {
+    a_suggestion_goes_in_where_it_was_offered(11..16);
+}
+#[test]
+fn a_suggestion_goes_in_where_it_was_offered_4() {
+    a_suggestion_goes_in_where_it_was_offered(16..21);
+}
+#[test]
+fn a_suggestion_goes_in_where_it_was_offered_5() {
+    a_suggestion_goes_in_where_it_was_offered(21..26);
+}
+#[test]
+fn a_suggestion_goes_in_where_it_was_offered_6() {
+    a_suggestion_goes_in_where_it_was_offered(26..31);
+}
+#[test]
+fn a_suggestion_goes_in_where_it_was_offered_7() {
+    a_suggestion_goes_in_where_it_was_offered(31..36);
+}
+#[test]
+fn a_suggestion_goes_in_where_it_was_offered_8() {
+    a_suggestion_goes_in_where_it_was_offered(36..41);
 }
 
 #[test]

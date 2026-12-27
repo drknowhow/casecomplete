@@ -2199,6 +2199,14 @@ mod tests {
             }
         }
 
+        /// Empties both fields; the first one has the focus.
+        fn clear(&self) {
+            for edit in self.edits {
+                unsafe { windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(edit, w!("")).unwrap() };
+            }
+            let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.edits[0]) };
+        }
+
         fn text(&self, edit: usize) -> String {
             let mut buf = [0u16; 64];
             let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(self.edits[edit], &mut buf) };
@@ -2243,7 +2251,7 @@ mod tests {
     }
 
     /// Whether Windows puts keys sent from inside a hook before the event that the hook is asked
-    /// about. Takes the front for a second or two, so only when nobody uses the PC:
+    /// about. Takes the front for some five seconds, so only when nobody uses the PC:
     /// `cargo test -p cc-hook -- --ignored held_keys_reach`.
     #[test]
     #[ignore]
@@ -2277,6 +2285,36 @@ mod tests {
         fields.key(b);
         fields.pump(100);
         assert_eq!((fields.text(0), fields.text(1)), ("xaab".into(), "b".into()), "a went where it was typed");
+        // The same while another thread types, as the main loop of the app does. The click waits
+        // for the key that is just going in, and the keys after that one stay out.
+        const DIGITS: &str = "0123456789";
+        let mut stopped = 0;
+        for round in 0..20 {
+            fields.clear();
+            hold();
+            fields.key(a);
+            fields.pump(20);
+            let sender = std::thread::spawn({
+                let (swallow, seen) = (swallow.clone(), swallow.passed());
+                move || {
+                    let go_on = || {
+                        let turn = swallow.turn();
+                        (swallow.passed() == seen).then_some(turn)
+                    };
+                    cc_inject::type_text_keys(DIGITS, std::time::Duration::from_millis(2), go_on).unwrap()
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_millis(round % 10 * 2));
+            fields.click(1);
+            stopped += u32::from(!sender.join().unwrap());
+            fields.key(b);
+            fields.pump(60);
+            let first = fields.text(0);
+            let digits = first.strip_suffix('a').unwrap_or_else(|| panic!("round {round}: {first:?}"));
+            assert!(DIGITS.starts_with(digits), "round {round}: {first:?}");
+            assert_eq!(fields.text(1), "b", "round {round}");
+        }
+        assert!(stopped > 3, "only {stopped} clicks came while keys went in");
     }
 
     /// The keys are sent from inside the timer, on the thread that also has to answer the hook
