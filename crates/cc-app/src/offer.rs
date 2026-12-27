@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use cc_store::Outcome;
 
-use crate::ghost;
+use cc_hook::next_word;
 
 /// Text taken from a suggestion and deleted this soon counts as undone.
 const UNDO_WITHIN: Duration = Duration::from_secs(10);
@@ -40,6 +40,8 @@ pub struct Offer {
     /// What was taken with Tab or Ctrl+Tab, and when last.
     taken: String,
     taken_at: Option<Instant>,
+    /// How many times.
+    takes: u32,
     /// Where the taken text stands in the shadow, in characters.
     place: Range<usize>,
 }
@@ -53,6 +55,8 @@ pub struct Ended {
     pub sentence: bool,
     pub confidence: f32,
     pub latency_ms: u32,
+    /// The keys that the user pressed for it: to ask for it, and to take it.
+    pub keys: u32,
     /// When text was last taken, and where all of it stands in the shadow, in characters.
     pub taken: Option<(Instant, Range<usize>)>,
 }
@@ -90,6 +94,7 @@ impl Offer {
     /// The user took `text`, which now ends at character `end` of the shadow.
     pub fn take(&mut self, text: &str, end: usize, now: Instant) {
         self.taken_at = Some(now);
+        self.takes += 1;
         let len = text.chars().count();
         if self.taken.is_empty() {
             self.place = end.saturating_sub(len)..end;
@@ -110,7 +115,7 @@ impl Offer {
         let latency_ms = self.seen_after?.as_millis() as u32;
         let end = self.pictures.iter().map(|(_, end)| *end).max().unwrap_or(0);
         let seen: String = self.text.chars().take(end).collect();
-        let first_word = seen[..ghost::next_word(&seen)].trim_end().chars().count();
+        let first_word = seen[..next_word(&seen)].trim_end().chars().count();
         let outcome = if !self.taken.is_empty() {
             Outcome::Accepted
         } else if first_word > 0 && self.used >= first_word {
@@ -122,7 +127,8 @@ impl Offer {
         };
         let text = if outcome == Outcome::Accepted { self.taken } else { seen };
         let taken = self.taken_at.map(|at| (at, self.place));
-        Some(Ended { outcome, text, sentence: self.sentence, confidence: self.confidence, latency_ms, taken })
+        let keys = self.takes + u32::from(self.sentence);
+        Some(Ended { outcome, text, sentence: self.sentence, confidence: self.confidence, latency_ms, keys, taken })
     }
 }
 
@@ -206,6 +212,7 @@ mod tests {
         assert!(offer.taken_up_to(20) && !offer.taken_up_to(16));
         let ended = offer.end(Gone::PassedOver).unwrap();
         assert_eq!((ended.outcome, ended.text.as_str(), ended.latency_ms), (Outcome::Accepted, "brown fox ", 140));
+        assert_eq!(ended.keys, 2);
         let (since, place) = ended.taken.unwrap();
         let taken = Taken { event_id: 1, since, place };
         assert!(!taken.deleted(15) && taken.deleted(14), "10 characters from 10 on");

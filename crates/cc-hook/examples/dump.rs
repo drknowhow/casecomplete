@@ -13,7 +13,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cc_hook::{now_ms, start, Stamped, SwallowState};
+use cc_hook::{now_ms, start, HookEvent, SwallowState};
 use crossbeam_channel::RecvTimeoutError;
 
 const RUN_FOR: Duration = Duration::from_secs(20);
@@ -23,16 +23,16 @@ fn main() -> anyhow::Result<()> {
     let ghost = args.iter().any(|a| a == "--ghost");
     let revert = args.iter().any(|a| a == "--revert");
 
-    let (tx, rx) = crossbeam_channel::bounded::<Stamped>(1024);
+    let (tx, rx) = crossbeam_channel::bounded::<(u64, HookEvent)>(1024);
     let swallow = Arc::new(SwallowState::default());
-    if ghost {
-        swallow.arm_tab(1, true, 0, 0);
-    }
+    // Again after each event, since a key that is taken uses it up.
+    let show = |swallow: &SwallowState| ghost && swallow.arm_tab(1, true, "brown fox", swallow.seen());
+    show(&swallow);
     if revert {
         swallow.offer_undo(now_ms() + RUN_FOR.as_millis() as u64);
     }
 
-    let handle = start(tx, swallow.clone(), |_, _, _| {})?;
+    let handle = start(move |seq, ev| drop(tx.try_send((seq, ev))), swallow.clone(), |_, _, _| {})?;
     println!(
         "cc-hook dump: running for {}s (ghost={ghost}, revert_window={revert}). Type in another window.",
         RUN_FOR.as_secs()
@@ -46,7 +46,10 @@ fn main() -> anyhow::Result<()> {
             break;
         }
         match rx.recv_timeout(deadline - now) {
-            Ok((seq, ev)) => println!("[{:>6} ms] #{seq} {:?}", now_ms(), ev),
+            Ok((seq, ev)) => {
+                println!("[{:>6} ms] #{seq} {:?}", now_ms(), ev);
+                show(&swallow);
+            }
             Err(RecvTimeoutError::Timeout) => break,
             Err(RecvTimeoutError::Disconnected) => break,
         }

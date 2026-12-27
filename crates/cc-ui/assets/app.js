@@ -471,8 +471,7 @@
   function contextBody(c, st) {
     if (!c) return '<div class="empty">Nothing yet. The last suggestion appears here once you type somewhere.</div>';
     const style = c.style_lines || [];
-    const floor = st && typeof st.word_confidence === 'number' ? st.word_confidence : null;
-    const gate = c.privacy_block ? 'blocked' : (c.sentence ? 'none, you asked for it' : (floor === null ? '–' : `passed ${floor.toFixed(2)}`));
+    const gate = c.privacy_block ? 'blocked' : (c.sentence ? 'none, you asked for it' : `passed ${limitText(c.limit)}`);
     // The prompt box is pre-wrapped, so its markup must not contain layout whitespace.
     const prompt = [
       `<span class="lab">style prefix (${style.length} of your accepted sentence${style.length === 1 ? '' : 's'})</span>`,

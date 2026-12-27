@@ -180,6 +180,7 @@ fn main() -> anyhow::Result<()> {
         sentence: false,
         completion: "lication".into(),
         confidence: 0.81,
+        limit: 0.7,
         latency_ms: 58,
         outcome: Some("accepted".into()),
         privacy_block: None,

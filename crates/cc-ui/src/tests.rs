@@ -527,6 +527,7 @@ fn context_is_null_until_the_app_publishes_one() {
         sentence: true,
         completion: "p running after a reboot.".into(),
         confidence: 0.34,
+        limit: 0.7,
         latency_ms: 131,
         outcome: Some("ignored".into()),
         privacy_block: None,

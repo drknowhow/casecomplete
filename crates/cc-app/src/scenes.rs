@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::Result;
 use cc_context::{FocusInfo, Rect};
-use cc_hook::{Press, Router, Stamped, Turn, Typed};
+use cc_hook::{next_word, Press, Router, Turn, Typed};
 use cc_overlay::Painted;
 
 use super::*;
@@ -22,6 +22,7 @@ const ESC: u32 = 0x1B;
 const HOME: u32 = 0x24;
 const RIGHT: u32 = 0x27;
 const CAPS: u32 = 0x14;
+const LSHIFT: u32 = 0xA0;
 const LCTRL: u32 = 0xA2;
 const Z: u32 = 0x5A;
 
@@ -42,8 +43,8 @@ struct Field {
     element: u64,
     exe: &'static str,
     text: String,
-    /// What stands behind the caret.
-    behind: &'static str,
+    /// What stands behind the caret, None when it does not say.
+    behind: Option<&'static str>,
     /// It gives its text and its caret.
     readable: bool,
     caret_known: bool,
@@ -58,7 +59,7 @@ fn field(window: isize, element: u64, exe: &'static str) -> Field {
         element,
         exe,
         text: String::new(),
-        behind: "",
+        behind: Some(""),
         readable: true,
         caret_known: true,
         password: false,
@@ -106,9 +107,11 @@ struct Sim {
     /// The app is sending a key. What the user does waits for that: the hook lets it in first.
     sending: Cell<bool>,
     waiting: RefCell<Vec<Happening>>,
-    /// What the user did: the key, None for the mouse, and the ghost that was on the screen
-    /// when the app swallowed that key.
-    log: RefCell<Vec<(Option<Key>, Option<String>)>>,
+    /// What the user did: the key, None for the mouse, and whether the app swallowed it.
+    log: RefCell<Vec<(Option<Key>, bool)>>,
+    /// Until then the app that has the focus takes in what was typed for the user, and must not
+    /// be asked anything.
+    busy: Cell<Instant>,
     /// The fields give this many characters less than were typed, and their caret stands there.
     lag: Cell<usize>,
     /// Where the last ghost was drawn.
@@ -145,6 +148,19 @@ impl Sim {
 
     fn pass(&self, time: Duration) {
         self.now.set(self.now.get() + time);
+    }
+
+    /// The app looks at the field that has the focus.
+    fn look(&self) -> std::cell::Ref<'_, Field> {
+        assert!(self.now() >= self.busy.get(), "asked while it takes in what was typed");
+        std::cell::Ref::map(self.fields.borrow(), |fields| &fields[self.focus.get()])
+    }
+
+    /// `n` characters went in for the user. A single one is a held key.
+    fn typed_for_user(&self, n: usize) {
+        if n > 1 {
+            self.busy.set(self.now() + Duration::from_millis((8 * n as u64).max(100)));
+        }
     }
 
     fn happens(&self, when: When) {
@@ -185,9 +201,8 @@ impl Sim {
         self.router.follow(vk, true, now);
         let press = Press { vk, ctrl, alt, win: false, shift, window: self.foreground(), now };
         let typed = || if let Char(c) = key { Typed::Text(c.into()) } else { Typed::Nothing };
-        let ghost = self.ghost.borrow().clone();
         let swallowed = self.router.press(press, || self.pointer_keys.get(), typed);
-        self.log.borrow_mut().push((Some(key), ghost.filter(|_| swallowed)));
+        self.log.borrow_mut().push((Some(key), swallowed));
         if !swallowed {
             self.reach_app(key);
         }
@@ -201,13 +216,13 @@ impl Sim {
             return;
         }
         self.router.click(self.foreground());
-        self.log.borrow_mut().push((None, None));
+        self.log.borrow_mut().push((None, false));
         self.focus.set(field);
     }
 
     fn wheel(&self) {
         self.router.wheel();
-        self.log.borrow_mut().push((None, None));
+        self.log.borrow_mut().push((None, false));
     }
 
     /// The picture on its way reaches the screen.
@@ -230,7 +245,7 @@ impl Sim {
             Plain(ENTER) => field.text.push('\n'),
             Plain(TAB) => field.text.push('\t'),
             Plain(BACK) => drop(field.text.pop()),
-            Plain(LCTRL) => {}
+            Plain(LCTRL | LSHIFT) => {}
             other => field.shortcuts.push(other),
         }
     }
@@ -259,7 +274,7 @@ impl Desk for Sim {
 
     fn focus_info(&self) -> Option<FocusInfo> {
         self.happens(When::Focus);
-        let f = &self.fields.borrow()[self.focus.get()];
+        let f = self.look();
         Some(FocusInfo {
             hwnd: f.window,
             window: f.window,
@@ -278,17 +293,17 @@ impl Desk for Sim {
     }
     fn text_before_caret(&self, max_chars: usize) -> Option<String> {
         self.happens(When::Read);
-        let field = &self.fields.borrow()[self.focus.get()];
+        let field = self.look();
         let len = field.text.chars().count().saturating_sub(self.lag.get());
         field.readable.then(|| field.text.chars().take(len).skip(len.saturating_sub(max_chars)).collect())
     }
     fn text_after_caret(&self, max_chars: usize) -> Option<String> {
-        let field = &self.fields.borrow()[self.focus.get()];
-        field.readable.then(|| field.behind.chars().take(max_chars).collect())
+        let field = self.look();
+        field.behind.filter(|_| field.readable).map(|behind| behind.chars().take(max_chars).collect())
     }
     /// A letter is 10 pixels wide, and a caret 1.
     fn caret_rect(&self) -> Option<Rect> {
-        let field = &self.fields.borrow()[self.focus.get()];
+        let field = self.look();
         let x = 10 * field.text.chars().count().saturating_sub(self.lag.get()) as i32;
         field.caret_known.then_some(Rect { x, y: 10, w: 1, h: 16 })
     }
@@ -311,6 +326,7 @@ impl Desk for Sim {
                 piece.chars().for_each(|c| self.reach_app(Char(c)));
             });
             deleted += backspaces;
+            self.typed_for_user(delete + text.chars().count());
             self.happens(When::Typed);
         }
         Ok(None)
@@ -320,6 +336,7 @@ impl Desk for Sim {
             let Some(turn) = go_on() else { return Ok(done) };
             self.send(turn, || self.reach_app(Plain(BACK)));
             self.pass(gap);
+            self.typed_for_user(n);
             self.happens(When::Typed);
         }
         Ok(n)
@@ -330,6 +347,7 @@ impl Desk for Sim {
         for piece in pieces {
             let Some(turn) = go_on() else { return Ok(false) };
             self.send(turn, || piece.chars().for_each(key));
+            self.typed_for_user(text.chars().count());
             if !gap.is_zero() {
                 self.pass(gap);
                 self.happens(When::Typed);
@@ -393,7 +411,7 @@ static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::n
 struct Scene {
     sim: Rc<Sim>,
     app: App,
-    keys: Receiver<Stamped>,
+    keys: Receiver<(u64, HookEvent, Instant)>,
     /// Last, so that the app has closed its files when the folder goes.
     _dir: TempDir,
 }
@@ -422,10 +440,18 @@ fn scene(fields: Vec<Field>) -> Scene {
     let (tx, keys) = unbounded();
     let swallow = Arc::new(SwallowState::with_keys(|_| true));
     let sim = Rc::new_cyclic(|sim: &std::rc::Weak<Sim>| Sim {
-        router: Router::new(tx, swallow.clone(), {
-            let sim = sim.clone();
-            move |keys: &str, _, _| sim.upgrade().unwrap().give_back(keys)
-        }, std::thread::yield_now),
+        router: Router::new(
+            {
+                let sim = sim.clone();
+                move |seq, ev| tx.send((seq, ev, sim.upgrade().unwrap().now())).unwrap()
+            },
+            swallow.clone(),
+            {
+                let sim = sim.clone();
+                move |keys: &str, _, _| sim.upgrade().unwrap().give_back(keys)
+            },
+            std::thread::yield_now,
+        ),
         now: Cell::new(*START + Duration::from_secs(5)),
         fields: RefCell::new(fields),
         focus: Cell::new(0),
@@ -438,6 +464,7 @@ fn scene(fields: Vec<Field>) -> Scene {
         waiting: RefCell::default(),
         log: RefCell::default(),
         painted: Cell::default(),
+        busy: Cell::new(*START),
         lag: Cell::new(0),
         drawn_x: Cell::new(0),
         requests: RefCell::default(),
@@ -470,8 +497,8 @@ impl Scene {
     /// One turn of the main loop, as in `run`.
     fn turn(&mut self) {
         match self.keys.try_recv() {
-            Ok((seq, ev)) => {
-                self.app.arrived = self.sim.now();
+            Ok((seq, ev, at)) => {
+                self.app.arrived = at;
                 self.app.on_key(seq, ev);
             }
             Err(_) => self.sim.pass(Duration::from_millis(20)),
@@ -537,6 +564,11 @@ impl Scene {
         let result = Ok(Completion { text: format!(" {text}"), mean_logprob: Some(0.6f32.ln()), ..Completion::default() });
         self.app.on_engine(Event::Done { gen, result });
         self.app.tick();
+    }
+
+    /// The questions about a word that hold `text`.
+    fn asked_about(&self, text: &str) -> Vec<String> {
+        self.sim.questions.borrow().iter().map(|q| q.prompt.clone()).filter(|p| p.contains(text)).collect()
     }
 
     fn ghost(&self) -> Option<String> {
@@ -888,6 +920,7 @@ fn tab_takes_only_what_is_on_the_screen() {
     s.sim.screen.set(Screen::Works);
     s.press(Plain(TAB));
     assert_eq!(s.sim.text(0), "the quick brown fox jumps");
+    s.wait(100);
     assert_eq!(s.ghost().as_deref(), Some(" over it"), "the rest is offered next");
 }
 
@@ -905,7 +938,7 @@ fn tab_takes_what_was_on_the_screen_when_it_was_pressed() {
 
 #[test]
 fn keys_typed_while_a_word_goes_in_come_before_the_rest_of_the_suggestion() {
-    for (typed, text) in [('f', "the quick brown fox jumps"), ('x', "the quick brown x")] {
+    for (typed, text) in [('f', "the quick brown fox jumps"), ('x', "the quick brown x\t")] {
         let mut s = scene(vec![editor()]);
         s.types("the quick ");
         s.suggests("brown fox jumps");
@@ -913,7 +946,8 @@ fn keys_typed_while_a_word_goes_in_come_before_the_rest_of_the_suggestion() {
         s.meanwhile(When::Focus, move |sim| sim.press(Char(typed)));
         s.sim.press(Ctrl(TAB));
         s.turn();
-        assert_eq!(s.ghost().as_deref(), Some("fox jumps"));
+        // The rest is not on the screen yet. The user knows it all the same.
+        assert_eq!((s.ghost(), s.sim.text(0).as_str()), (None, "the quick brown "));
         s.sim.press(Plain(TAB));
         s.wait(500);
         assert_eq!(s.sim.text(0), text);
@@ -1006,7 +1040,7 @@ fn one_taken_while_the_model_still_writes_counts_as_taken() {
     s.press(Plain(TAB));
     assert_eq!(s.sim.text(0), "the quick brown fox jumps");
     assert_eq!(s.counts(), [1, 1, 0, 0, 0]);
-    assert_eq!(s.app.store.metrics(None).unwrap().chars_saved, 14, "Tab is a key too");
+    assert_eq!(s.app.store.metrics(None).unwrap().chars_saved, 13, "less Tab and the key that asked for it");
 }
 
 #[test]
@@ -1043,6 +1077,7 @@ fn a_word_taken_counts_as_that_word() {
     s.suggests("brown fox jumps");
     s.done("brown fox jumps");
     s.press(Ctrl(TAB));
+    s.wait(100);
     assert_eq!(s.ghost().as_deref(), Some("fox jumps"));
     s.types("dog");
     assert_eq!(s.sim.text(0), "the quick brown dog");
@@ -1311,6 +1346,32 @@ fn a_word_waits_until_the_field_shows_the_last_key() {
     s.wait(200);
     assert_eq!(s.ghost().as_deref(), Some("brown"));
     assert!(s.app.shadow.text().ends_with("red "));
+    let begun = s.sim.now();
+    s.sim.press(Plain(TAB));
+    s.turn();
+    assert_eq!((s.sim.text(0).as_str(), s.sim.now()), ("the quick red brown", begun), "that is known by now");
+}
+
+#[test]
+fn a_word_does_not_wait_for_shift_or_vanish_after_a_click() {
+    let mut s = scene(vec![editor()]);
+    s.types("the quick");
+    s.expects(&[(" brown", 0.8)]);
+    s.sim.press(Char(' '));
+    s.turn();
+    // It repeats while it is held down.
+    for _ in 0..3 {
+        s.sim.press(Plain(LSHIFT));
+        s.turn();
+        s.turn();
+    }
+    assert_eq!(s.ghost().as_deref(), Some("brown"));
+    let mut s = scene(vec![editor(), Field { text: "see you ".into(), ..field(1, 2, "code.exe") }]);
+    s.expects(&[(" tomorrow", 0.8), (" there", 0.1)]);
+    s.sim.click(1);
+    s.press(Char('t'));
+    s.wait(400);
+    assert_eq!(s.ghost().as_deref(), Some("omorrow"), "the field is read once more after a click");
 }
 
 #[test]
@@ -1367,8 +1428,9 @@ fn no_word_is_offered_where_it_does_not_belong() {
     let terminal = Field { readable: false, ..field(1, 1, "windowsterminal.exe") };
     let password = Field { password: true, ..editor() };
     let denied = field(1, 1, "keepassxc.exe");
-    let in_the_middle = Field { behind: " fox jumps", ..editor() };
-    for (field, asks) in [(terminal, true), (password, false), (denied, false), (in_the_middle, true)] {
+    let before = |behind| Field { behind, ..editor() };
+    let (in_the_middle, far, not_known) = (before(Some(" fox jumps")), before(Some("       fox")), before(None));
+    for (field, asks) in [(terminal, true), (password, false), (denied, false), (in_the_middle, true), (far, true), (not_known, true)] {
         let name = format!("{} {:?}", field.exe, field.behind);
         let mut s = scene(vec![field]);
         s.expects(&[(" brown", 0.8)]);
@@ -1379,7 +1441,7 @@ fn no_word_is_offered_where_it_does_not_belong() {
         s.press(Plain(TAB));
         assert_eq!(s.sim.text(0), "the quick \t", "{name}");
     }
-    let mut s = scene(vec![Field { behind: " \nfox jumps", ..editor() }]);
+    let mut s = scene(vec![before(Some(" \nfox jumps"))]);
     s.expects(&[(" brown", 0.8)]);
     s.types("the quick ");
     assert!(s.ghost().is_some(), "the next line is free");
@@ -1397,9 +1459,220 @@ fn nothing_is_asked_about_a_secret() {
 }
 
 #[test]
+fn a_secret_is_in_nothing_that_the_model_gets() {
+    // The text is cut at the start when it gets long, and without its last word a little later.
+    for len in 1190..1215 {
+        let mut s = scene(vec![editor()]);
+        let words = "we meet at the old town hall ".repeat(50);
+        let text = format!("password: hunter2 {}", &words[..len - 18]);
+        s.app.shadow.reset(&text);
+        let _ = s.app.ask_about_word();
+        assert!(s.asked_about("hunter2").is_empty(), "{len}");
+    }
+    // Nor how a secret goes on that is still being typed.
+    let mut s = scene(vec![editor()]);
+    s.app.shadow.reset("my password: hunter2");
+    assert!(s.app.ask_about_word().is_err());
+    // A sentence with a secret before the one that is typed: for a word, a fix and a sentence.
+    let mut s = scene(vec![editor()]);
+    s.expects(&[(" month", 0.8)]);
+    s.types("password: hunter2. we meet next morth ");
+    s.press(CtrlAlt(RIGHT));
+    s.wait(300);
+    assert!(s.asked_about("hunter2").is_empty() && s.sim.requests.borrow().is_empty());
+    assert_eq!((s.ghost(), s.app.pending, s.app.wants_sentence), (None, false, false), "nothing is waited for");
+    assert_eq!(s.app.ui_state.last_context.lock().unwrap().as_ref().unwrap().privacy_block.as_deref(), Some("secret after its label"));
+    // One that Tab has just finished.
+    let mut s = scene(vec![editor()]);
+    s.expects(&[(" welcome", 0.9)]);
+    s.types("my password: ");
+    s.press(Plain(TAB));
+    s.wait(300);
+    assert_eq!((s.sim.text(0).as_str(), s.ghost(), s.app.pending), ("my password: welcome", None, false));
+    assert!(s.asked_about("welcome").is_empty());
+}
+
+#[test]
+fn a_sentence_with_a_secret_is_no_example_of_the_users_style() {
+    let mut s = scene(vec![editor()]);
+    for sentence in ["see you at the old town hall", "my card is 4111 1111 1111 1111"] {
+        s.types("so ");
+        s.suggests(sentence);
+        s.press(Plain(TAB));
+        s.types(". ");
+    }
+    assert_eq!(s.app.store.recent_accepted(9, None).unwrap().len(), 2);
+    s.app.refresh_style();
+    assert_eq!(s.app.style_lines, ["see you at the old town hall"]);
+}
+
+#[test]
+fn a_word_goes_in_only_where_the_field_has_what_it_was_offered_for() {
+    type Change = fn(&mut Field);
+    let changes: [(&str, Change); 4] = [
+        ("a letter is gone", |f| f.text.truncate(f.text.len() - 1)),
+        ("there is more before it", |f| f.text.insert_str(0, "now ")),
+        ("another text", |f| f.text = "a quick red b".into()),
+        ("it gives no text any more", |f| f.readable = false),
+    ];
+    for (name, change) in changes {
+        let mut s = with_a_word();
+        s.types("b");
+        assert_eq!(s.ghost().as_deref(), Some("rown"));
+        change(&mut s.sim.fields.borrow_mut()[0]);
+        let before = s.sim.text(0);
+        s.press(Plain(TAB));
+        s.wait(300);
+        assert_eq!((s.sim.text(0), s.ghost()), (before, None), "{name}");
+        assert!(!s.app.swallow.capturing(), "{name}");
+    }
+    // The space before the word is gone.
+    let mut s = with_a_word();
+    s.sim.fields.borrow_mut()[0].text.pop();
+    s.press(Plain(TAB));
+    assert_eq!(s.sim.text(0), "the quick");
+    // One that is only slow gets the word a little later.
+    let mut s = with_a_word();
+    s.sim.press(Char('b'));
+    s.sim.lag.set(1);
+    s.sim.press(Plain(TAB));
+    s.meanwhile(When::Sleep, |_| {});
+    s.meanwhile(When::Sleep, |sim| {
+        sim.press(Char('!'));
+        sim.lag.set(0);
+    });
+    s.wait(300);
+    assert_eq!(s.sim.text(0), "the quick brown!");
+    // A field that never gave its text has only what was typed to go by.
+    let mut s = scene(vec![Field { readable: false, ..editor() }]);
+    s.expects(&[(" brown", 0.8)]);
+    s.types("the quick ");
+    s.press(Plain(TAB));
+    assert_eq!(s.sim.text(0), "the quick brown");
+}
+
+#[test]
+fn no_word_is_offered_while_a_letter_is_missing() {
+    let mut s = scene(vec![editor()]);
+    s.expects(&[(" brown", 0.5), (" bright", 0.1), (" fox", 0.3)]);
+    s.types("the quick ");
+    // The page swallows the letter.
+    s.sim.press(Char('b'));
+    s.sim.fields.borrow_mut()[0].text.pop();
+    for _ in 0..30 {
+        s.turn();
+        assert_eq!(s.ghost(), None);
+    }
+    assert_eq!(s.app.shadow.text(), "the quick ", "read again");
+    s.types("b");
+    assert_eq!(s.ghost().as_deref(), Some("rown"));
+}
+
+#[test]
+fn an_answer_that_comes_after_a_pause_is_for_nothing() {
+    for pause in [TrayEvent::PauseMinutes(1), TrayEvent::Enabled(false)] {
+        let mut s = scene(vec![editor()]);
+        s.sim.slow.set(true);
+        s.types("the quick br");
+        s.app.on_tray(pause.clone());
+        s.expects(&[(" brown", 0.8)]);
+        s.wait(300);
+        assert_eq!((s.ghost(), s.app.pending), (None, false), "{pause:?}");
+        s.press(Plain(TAB));
+        assert_eq!(s.sim.text(0), "the quick br\t", "{pause:?}");
+        assert!(s.sim.questions.borrow().iter().all(|q| q.withdrawn.is_cancelled()), "{pause:?}");
+        s.app.on_tray(TrayEvent::Enabled(true));
+        s.sim.slow.set(false);
+        s.types("the quick br");
+        s.wait(300);
+        s.types("o");
+        assert_eq!(s.ghost().as_deref(), Some("wn"), "{pause:?}: and on again");
+    }
+}
+
+#[test]
+fn a_tab_before_the_app_hears_of_the_letter_is_for_what_is_left() {
+    for (typed, text) in [("x", "the quick x\t"), ("b", "the quick brown"), ("bx", "the quick bx\t"), ("brown", "the quick brown\t")] {
+        let mut s = with_a_word();
+        typed.chars().for_each(|c| s.sim.press(Char(c)));
+        s.sim.press(Plain(TAB));
+        s.wait(300);
+        assert_eq!(s.sim.text(0), text, "{typed:?}");
+    }
+    // The picture is on the screen, and a letter comes before the app has seen that.
+    let mut s = scene(vec![editor()]);
+    s.expects(&[(" brown", 0.8)]);
+    s.sim.screen.set(Screen::Slow);
+    s.types("the quick ");
+    s.sim.paint();
+    s.sim.press(Char('b'));
+    s.app.tick();
+    s.turn();
+    assert_eq!(s.ghost().as_deref(), Some("brown"), "the next picture is still on its way");
+    s.press(Plain(TAB));
+    assert_eq!(s.sim.text(0), "the quick brown");
+}
+
+#[test]
+fn a_word_put_away_does_not_keep_the_next_one_back() {
+    let mut s = with_a_word();
+    s.press(Plain(ESC));
+    // The fix at its end comes first.
+    s.types("thhe ");
+    s.wait(300);
+    assert_eq!((s.sim.text(0).as_str(), s.ghost().as_deref()), ("the quick the ", Some("brown")));
+}
+
+#[test]
+fn a_word_taken_and_changed_is_whole_no_more() {
+    for (key, text) in [(Some(Plain(BACK)), "the quick brows"), (None, "the quick browns")] {
+        let mut s = with_a_word();
+        s.press(Plain(TAB));
+        s.expects(&[(" fox", 0.9)]);
+        key.into_iter().for_each(|key| s.press(key));
+        s.types("s");
+        s.wait(300);
+        assert_eq!((s.sim.text(0).as_str(), s.ghost()), (text, None));
+        assert!(s.asked_about("s").iter().all(|asked| !asked.ends_with('s')), "{text}");
+    }
+}
+
+#[test]
+fn a_held_key_counts_from_when_it_was_pressed() {
+    let mut s = scene(vec![editor()]);
+    s.expects(&[(" brown", 0.8)]);
+    s.types("so thhe");
+    let pressed = Rc::new(Cell::new(None));
+    let at = pressed.clone();
+    s.meanwhile(When::Sleep, move |sim| {
+        at.set(Some(sim.now()));
+        sim.press(Char('b'));
+        // Shift says nothing about a word.
+        sim.pass(Duration::from_millis(30));
+        sim.press(Plain(LSHIFT));
+    });
+    s.types(" ");
+    s.wait(300);
+    assert_eq!((s.sim.text(0).as_str(), s.ghost().as_deref()), ("so the b", Some("rown")));
+    let shown = s.sim.painted.get().at.unwrap().duration_since(pressed.get().unwrap());
+    s.types("x");
+    assert!(shown > Duration::from_millis(100), "{shown:?}");
+    assert_eq!(u128::from(s.latency()), shown.as_millis());
+}
+
+#[test]
+fn the_context_page_says_which_limit_held() {
+    let mut s = with_a_word();
+    s.app.word_conf = 0.9;
+    s.types("b");
+    assert_eq!(s.app.ui_state.last_context.lock().unwrap().as_ref().unwrap().limit, 0.7);
+}
+
+#[test]
 fn esc_puts_words_away_until_the_next_one() {
     let mut s = with_a_word();
     s.sim.press(Plain(TAB));
+    s.turn();
     s.sim.press(Plain(ESC));
     s.expects(&[(" fox", 0.9)]);
     s.wait(300);
@@ -1483,10 +1756,11 @@ fn a_sentence_goes_on_from_the_word_on_show() {
     assert_eq!(s.sim.requests.borrow().last().unwrap().1, "the quick brown");
     [" fox", " jumps"].into_iter().for_each(|w| s.token(w, 0.1));
     assert_eq!(s.ghost().as_deref(), Some("rown fox jumps"), "however unsure the model is");
-    s.sim.lag.set(5);
+    s.meanwhile(When::Send, |sim| sim.lag.set(5));
     s.press(Ctrl(TAB));
+    s.wait(60);
     s.sim.lag.set(0);
-    s.wait(200);
+    s.wait(150);
     assert_eq!((s.sim.text(0).as_str(), s.ghost().as_deref()), ("the quick brown ", Some("fox jumps")));
     assert_eq!(s.sim.drawn_x.get(), 161, "behind it, although the program was slow");
     s.press(Plain(TAB));
@@ -1520,6 +1794,89 @@ fn a_sentence_can_be_had_when_no_word_is_on_show() {
 }
 
 #[test]
+fn a_sentence_needs_no_word_to_begin_with() {
+    let key = CtrlAlt(RIGHT);
+    // What is typed, what the model expects next, what it is then sent, what it writes, and
+    // what is on show.
+    type Case = (&'static str, &'static [(&'static str, f32)], &'static str, &'static [&'static str], Option<&'static str>);
+    let cases: [Case; 6] = [
+        ("Hello", &[], "Hello", &[",", " how"], Some(", how")),
+        ("in ", &[(" 2026", 0.9)], "in", &[" 2026", " we"], Some("2026 we")),
+        ("so ", &[(" refrig", 0.9)], "so", &["", " ", "3"], Some("3")),
+        ("see www.exam", &[], "see www.exam", &["ple", ".com"], Some("ple.com")),
+        ("the quick ", &[(" 1", 0.9)], "the quick", &["ly", " and"], None),
+        ("the quick ", &[(" 1", 0.9)], "the quick", &[",", " but"], Some(", but")),
+    ];
+    for (typed, expects, prompt, tokens, ghost) in cases {
+        let mut s = scene(vec![editor()]);
+        s.expects(expects);
+        s.types(typed);
+        s.press(key);
+        assert_eq!(s.sim.requests.borrow().last().map(|r| r.1.as_str()), Some(prompt), "{typed:?}");
+        tokens.iter().for_each(|t| s.token(t, 0.5));
+        assert_eq!(s.ghost().as_deref(), ghost, "{typed:?}");
+        s.press(Plain(TAB));
+        assert_eq!(s.sim.text(0), format!("{typed}{}", ghost.unwrap_or("\t")), "{typed:?}");
+    }
+    // Nor an answer about one.
+    let mut s = scene(vec![editor()]);
+    s.sim.slow.set(true);
+    s.types("the quick br");
+    *s.sim.questions.borrow().last().unwrap().answer.lock().unwrap() = Some(Err("busy".into()));
+    s.wait(100);
+    s.press(key);
+    assert_eq!(s.sim.requests.borrow().last().unwrap().1, "the quick br");
+}
+
+#[test]
+fn a_sentence_that_was_asked_for_survives_a_second_look_at_the_field() {
+    let mut s = scene(vec![editor()]);
+    s.types("the quick ");
+    s.expects(&[(" brown", 0.5)]);
+    // The page has changed the text by itself.
+    s.sim.fields.borrow_mut()[0].text = "so the red ".into();
+    s.press(CtrlAlt(RIGHT));
+    s.wait(300);
+    assert_eq!(s.sim.requests.borrow().last().unwrap().1, "so the red brown");
+    assert_eq!((s.ghost().as_deref(), s.app.pending, s.app.wants_sentence), (Some("brown"), false, false));
+}
+
+#[test]
+fn nothing_is_looked_at_while_a_word_goes_in() {
+    // The desk refuses every look at a field that takes in what was typed for the user.
+    let mut s = scene(vec![editor()]);
+    s.types("the quick ");
+    s.suggests("brown fox");
+    let begun = s.sim.now();
+    s.sim.press(Ctrl(TAB));
+    s.turn();
+    for word in [" jumps", " over"] {
+        s.sim.press(Plain(LCTRL));
+        s.token(word, 0.6);
+        s.turn();
+    }
+    assert_eq!((s.sim.text(0).as_str(), s.ghost()), ("the quick brown ", None));
+    while s.ghost().is_none() {
+        s.turn();
+    }
+    let after = s.sim.now() - begun;
+    assert!((100..=130).contains(&after.as_millis()), "{after:?}, and no key makes it shorter");
+    assert_eq!((s.ghost().as_deref(), s.sim.drawn_x.get()), (Some("fox jumps over"), 161));
+    // The next one at once: it goes in, although its picture was never on the screen.
+    s.turn();
+    s.sim.press(Ctrl(TAB));
+    s.turn();
+    s.sim.press(Ctrl(TAB));
+    s.sim.press(Plain(TAB));
+    s.wait(600);
+    assert_eq!(s.sim.text(0), "the quick brown fox jumps over");
+    assert!(s.sim.fields.borrow()[0].shortcuts.is_empty(), "no Ctrl+Tab went to the app");
+    s.types(" ");
+    let m = s.app.store.metrics(None).unwrap();
+    assert_eq!((m.completions_accepted, m.chars_saved), (1, 20 - 5), "asked for once, taken four times");
+}
+
+#[test]
 fn the_sentence_key_is_the_apps_where_there_is_no_sentence() {
     let key = CtrlAlt(RIGHT);
     let mut s = scene(vec![Field { readable: false, ..field(1, 1, "windowsterminal.exe") }]);
@@ -1534,8 +1891,25 @@ fn the_sentence_key_is_the_apps_where_there_is_no_sentence() {
     let mut s = scene(vec![editor()]);
     s.types("the quick ");
     s.app.on_engine(Event::Status(Status::Starting { model: DEFAULT_MODEL.into() }));
+    s.app.tick();
     s.press(key);
     assert_eq!(s.sim.fields.borrow()[0].shortcuts, [key], "no model");
+    let mut s = scene(vec![editor()]);
+    s.press(key);
+    assert_eq!(s.sim.fields.borrow()[0].shortcuts, [key], "no text");
+    // From the click on, and not only when the app has looked.
+    for there in [Field { password: true, ..field(1, 2, "code.exe") }, Field { text: "so ".into(), ..field(1, 2, "code.exe") }] {
+        let password = there.password;
+        let mut s = scene(vec![editor(), there]);
+        s.types("the quick ");
+        s.sim.click(1);
+        s.press(key);
+        assert_eq!(s.sim.fields.borrow()[1].shortcuts, [key]);
+        s.wait(400);
+        s.press(key);
+        assert_eq!(s.sim.fields.borrow()[1].shortcuts.len(), if password { 2 } else { 1 });
+        assert_eq!(s.sim.requests.borrow().len(), usize::from(!password));
+    }
 }
 
 #[test]
@@ -1693,11 +2067,11 @@ fn word_end(rest: &str) -> usize {
 /// shortcut may stop it half way: after a piece, or after any key where it types key by key
 /// (`slowly`).
 const PHRASE: &str = "brown fox jumps over the lazy dog";
-fn outcomes(text: String, log: &[(Option<Key>, Option<String>)], slowly: bool, words: bool) -> Vec<String> {
+fn outcomes(text: String, log: &[(Option<Key>, bool)], slowly: bool, words: bool) -> Vec<String> {
     // The text, and how much of the suggestion stands in it as long as that is on offer. Words
     // are offered for as long as the text agrees with them.
     let mut all = vec![(text, Some(0))];
-    for (i, (key, ghost)) in log.iter().enumerate() {
+    for (i, (key, swallowed)) in log.iter().enumerate() {
         let stopped = log[i + 1..].iter().any(|(key, _)| !matches!(key, Some(Char(_))));
         let mut taken = Vec::new();
         for (text, used) in &mut all {
@@ -1710,11 +2084,11 @@ fn outcomes(text: String, log: &[(Option<Key>, Option<String>)], slowly: bool, w
                         *used = used.filter(|_| rest.starts_with(*c)).map(|used| used + 1);
                     }
                 }
-                Some(Plain(TAB) | Ctrl(TAB)) if ghost.is_some() && !rest.is_empty() => {
+                Some(Plain(TAB) | Ctrl(TAB)) if *swallowed && !rest.is_empty() => {
                     let end = match key {
                         Some(Plain(TAB)) if words => word_end(rest),
                         Some(Plain(TAB)) => rest.len(),
-                        _ => ghost::next_word(rest),
+                        _ => next_word(rest),
                     };
                     taken.push((format!("{text}{}", &rest[..end]), used.map(|used| used + end)));
                     if stopped {
@@ -1727,7 +2101,7 @@ fn outcomes(text: String, log: &[(Option<Key>, Option<String>)], slowly: bool, w
                     }
                     *used = used.filter(|_| words);
                 }
-                Some(Plain(TAB)) if ghost.is_none() => {
+                Some(Plain(TAB)) if !swallowed => {
                     text.push('\t');
                     *used = None;
                 }
@@ -1787,17 +2161,22 @@ fn a_suggestion_goes_in_where_it_was_offered(seeds: std::ops::Range<u64>, words:
                     5 | 6 => Some(Plain(TAB)),
                     7..10 => {
                         let rest = &PHRASE[next.min(PHRASE.len())..];
-                        next += ghost::next_word(rest);
+                        next += next_word(rest);
                         Some(Ctrl(TAB))
                     }
                     10 => Some(Plain(ESC)),
                     _ => None,
                 };
                 let wheel = dice.roll(2) == 0;
-                let act = move |sim: &Sim| match key {
-                    Some(key) => sim.press(key),
-                    None if wheel => sim.wheel(),
-                    None => sim.click(0),
+                // Now and then the field shows a letter a little late.
+                let late = matches!(key, Some(Char(_))) && dice.roll(4) == 0;
+                let act = move |sim: &Sim| {
+                    match key {
+                        Some(key) => sim.press(key),
+                        None if wheel => sim.wheel(),
+                        None => sim.click(0),
+                    }
+                    sim.lag.set(usize::from(late));
                 };
                 if dice.roll(3) == 0 {
                     let when = [When::Focus, When::Read, When::Sleep, When::Send, When::Typed][dice.roll(5) as usize];
@@ -1810,7 +2189,13 @@ fn a_suggestion_goes_in_where_it_was_offered(seeds: std::ops::Range<u64>, words:
                 }
                 // The next word is there after a while.
                 let turns = if words && dice.roll(3) > 0 { 12 } else { 4 };
-                (0..dice.roll(turns)).for_each(|_| s.turn());
+                for turn in 0..dice.roll(turns) {
+                    if turn == 4 {
+                        s.sim.lag.set(0);
+                    }
+                    s.turn();
+                }
+                s.sim.lag.set(0);
             }
             s.sim.meanwhile.borrow_mut().clear();
             s.wait(600);
