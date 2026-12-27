@@ -40,6 +40,16 @@ impl Gap {
         Self { usual, most }
     }
 
+    /// The same for a field that is not to be asked any more.
+    pub const fn without_asking(self) -> Self {
+        Self::fixed(self.usual)
+    }
+
+    /// How long a key takes that has arrived at once, and one that never arrives.
+    pub fn lasts(self) -> (Duration, Duration) {
+        (self.usual, self.usual.max(self.most))
+    }
+
     pub fn is_none(self) -> bool {
         self.usual.is_zero()
     }

@@ -24,14 +24,6 @@ pub enum How {
     Paste,
 }
 
-/// A key that goes in by itself is waited for so long at most, in a field that tells when it has
-/// arrived.
-const ARRIVES_WITHIN: Duration = Duration::from_millis(100);
-
-fn until_in(gap: Duration) -> Gap {
-    Gap::until_in(gap, ARRIVES_WITHIN.max(gap))
-}
-
 /// Asked before keys go in; they stop when it returns none. The turn lasts until they are in.
 pub type GoOn<'a, 't> = &'a dyn Fn() -> Option<Turn<'t>>;
 
@@ -56,9 +48,9 @@ pub trait Desk {
     /// in, else after how many Backspaces it was stopped.
     fn retype<'t>(&self, delete: usize, text: &str, go_on: GoOn<'_, 't>) -> Result<Option<usize>>;
     /// Returns how many Backspaces went in.
-    fn backspace<'t>(&self, n: usize, gap: Duration, go_on: GoOn<'_, 't>) -> Result<usize>;
+    fn backspace<'t>(&self, n: usize, gap: Gap, go_on: GoOn<'_, 't>) -> Result<usize>;
     /// False when it was stopped.
-    fn type_text<'t>(&self, text: &str, how: How, gap: Duration, go_on: GoOn<'_, 't>) -> Result<bool>;
+    fn type_text<'t>(&self, text: &str, how: How, gap: Gap, go_on: GoOn<'_, 't>) -> Result<bool>;
 
     /// Returns its number for `painted`.
     fn show_ghost(&self, text: &str, x: i32, y: i32, style: &GhostStyle) -> u64;
@@ -133,13 +125,13 @@ impl Desk for Windows {
     fn retype<'t>(&self, delete: usize, text: &str, go_on: GoOn<'_, 't>) -> Result<Option<usize>> {
         cc_inject::retype(delete, text, go_on)
     }
-    fn backspace<'t>(&self, n: usize, gap: Duration, go_on: GoOn<'_, 't>) -> Result<usize> {
-        cc_inject::backspace_slow(n, until_in(gap), go_on)
+    fn backspace<'t>(&self, n: usize, gap: Gap, go_on: GoOn<'_, 't>) -> Result<usize> {
+        cc_inject::backspace_slow(n, gap, go_on)
     }
-    fn type_text<'t>(&self, text: &str, how: How, gap: Duration, go_on: GoOn<'_, 't>) -> Result<bool> {
+    fn type_text<'t>(&self, text: &str, how: How, gap: Gap, go_on: GoOn<'_, 't>) -> Result<bool> {
         match how {
-            How::Keys => cc_inject::type_text_keys(text, until_in(gap), go_on),
-            How::Unicode => cc_inject::type_text_slow(text, until_in(gap), go_on),
+            How::Keys => cc_inject::type_text_keys(text, gap, go_on),
+            How::Unicode => cc_inject::type_text_slow(text, gap, go_on),
             How::Paste => cc_inject::paste_text(text, go_on),
         }
     }
