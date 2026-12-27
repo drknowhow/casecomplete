@@ -920,11 +920,13 @@ impl Router {
     pub fn press(&self, p: Press, pointer_keys: impl FnOnce() -> bool, text: impl FnOnce() -> Typed) -> bool {
         let state = &self.swallow;
         if is_modifier(p.vk) {
-            if matches!(p.vk, vk::SHIFT | vk::LSHIFT | vk::RSHIFT | vk::CAPITAL) {
+            let shift = matches!(p.vk, vk::SHIFT | vk::LSHIFT | vk::RSHIFT);
+            if (shift && !self.holds_a_key_for_shift()) || p.vk == vk::CAPITAL {
                 // In the middle of what is just going in it would change the letters after it.
                 drop(state.capturing().then(|| self.go_first()));
             } else {
-                // With Ctrl, Alt or Win down, the held keys would become shortcuts.
+                // With Ctrl, Alt or Win down, the held keys would become shortcuts. With Shift a
+                // held Tab would go back, and a held Enter not send.
                 self.let_held_keys_go_first(p.window);
             }
             (self.report)(state.passed(), HookEvent::Other(p.vk));
@@ -1030,6 +1032,13 @@ impl Router {
                 false
             }
         }
+    }
+
+    /// Whether a held key is still to be typed that is another one with Shift. Letters are sent
+    /// as what they are.
+    fn holds_a_key_for_shift(&self) -> bool {
+        let typed = self.swallow.typed.load(Ordering::SeqCst);
+        self.held.borrow().iter().any(|k| k.number > typed && matches!(k.c, '\t' | '\n'))
     }
 
     fn captured(&self, key: Held) {
@@ -2521,6 +2530,25 @@ mod tests {
     fn a_wide_space_after_the_next_word_is_not_cut_in_half() {
         assert_eq!(next_word("10\u{a0}km"), "10\u{a0}".len());
         assert_eq!(next_word(" caf\u{e9}\u{202f}noir"), " caf\u{e9}\u{202f}".len());
+    }
+
+    #[test]
+    fn shift_comes_after_a_held_tab_and_not_after_letters() {
+        for (keys, first) in [("ab\u{8}", ""), ("a\t", "a\t"), ("\n", "\n")] {
+            let r = rig();
+            r.swallow.offer_undo(1000);
+            assert!(r.plain(press(vk::BACK, 0)));
+            for c in keys.chars() {
+                assert!(match c {
+                    '\t' => r.plain(press(vk::TAB, 0)),
+                    '\n' => r.plain(press(vk::RETURN, 0)),
+                    '\u{8}' => r.plain(press(vk::BACK, 0)),
+                    _ => r.key(c),
+                });
+            }
+            goes_down(&r.router, vk::LSHIFT);
+            assert_eq!((r.typed().as_str(), r.swallow.capturing()), (first, first.is_empty()), "{keys:?}");
+        }
     }
 
     /// Two threads type held keys into one app, one of them getting stuck at random; at the end

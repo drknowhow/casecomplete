@@ -151,9 +151,36 @@ impl Taken {
     }
 }
 
+/// What a grey text shows of `token`, which the model wrote, and whether the sentence is over,
+/// as it is with its line: a new line typed into a chat field sends the message, and a tab leaves
+/// the field. `begun`: some of the sentence is there. New lines before that count for nothing.
+pub fn on_one_line(token: &str, begun: bool) -> (String, bool) {
+    let token = if begun { token } else { token.trim_start_matches(['\r', '\n']) };
+    let end = token.find(['\r', '\n']);
+    let line = token[..end.unwrap_or(token.len())].replace('\t', " ").replace(char::is_control, "");
+    let over = end.is_some() && (begun || !line.trim().is_empty());
+    (line, over)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sentence_is_over_with_its_line() {
+        for (token, begun, shown, over) in [
+            (" how", true, " how", false),
+            ("how\nare", true, "how", true),
+            ("\r\n", true, "", true),
+            ("\n\n", false, "", false),
+            ("\nThank", false, "Thank", false),
+            ("Thank\n", false, "Thank", true),
+            (" \nThank", false, " ", false),
+            ("so\tit\u{7}s", true, "so its", false),
+        ] {
+            assert_eq!(on_one_line(token, begun), (shown.into(), over), "{token:?}, begun: {begun}");
+        }
+    }
 
     fn drawn(text: &str) -> Offer {
         let now = Instant::now();
