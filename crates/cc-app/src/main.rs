@@ -38,7 +38,7 @@ use anyhow::Context;
 use cc_correct::{AutocorrectList, Checker, PersonalDictionary, Severity};
 use cc_engine::{Answer, Completion, Engine, Event, Status};
 use cc_hook::{HookEvent, Seen, ShadowBuffer, SwallowState, Turn};
-use cc_inject::Gap;
+use cc_inject::Put;
 use cc_overlay::{GhostStyle, Overlay};
 use cc_store::{Action, Landing, NewEvent, Outcome, Source, Store};
 use cc_tray::{Tray, TrayEvent, TrayState};
@@ -1380,8 +1380,8 @@ impl App {
     }
 
     /// The gap between keys typed into this app.
-    fn key_gap(&self) -> Gap {
-        if self.bursts_fail.contains(&self.last_exe) { one_by_one() } else { Gap::NONE }
+    fn key_gap(&self) -> Duration {
+        if self.bursts_fail.contains(&self.last_exe) { Duration::from_millis(fix_key_gap_ms()) } else { Duration::ZERO }
     }
 
     /// Types the ghost, or its next word unless `whole`. False when there is none. `picture` is
@@ -1427,8 +1427,12 @@ impl App {
         let text = std::mem::replace(&mut self.ghost, rest);
         log::debug!("inject {} characters", text.chars().count());
         let how = accept_mode();
-        let gap = if matches!(how, How::Keys) { self.key_gap() } else { Gap::NONE };
-        let result = self.desk.type_text(&text, how, gap, &steady);
+        let gap = if matches!(how, How::Keys) { self.key_gap() } else { Duration::ZERO };
+        let put = if gap.is_zero() { None } else { self.desk.put("", &text, &steady) };
+        let result = match put {
+            Some(put) => Ok(put == Put::In),
+            None => self.desk.type_text(&text, how, gap, &steady),
+        };
         self.end_capture();
         self.settles = self.desk.now() + inject_settle(text.chars().count());
         if !matches!(result, Ok(true)) {
@@ -1774,7 +1778,7 @@ impl App {
             self.resync_soon();
             return false;
         }
-        let result = self.type_edit(del, typed, &steady);
+        let result = self.type_edit(delete, typed, &steady);
         self.end_capture();
         self.settles = self.desk.now() + inject_settle(del + typed.chars().count());
         match result {
@@ -1808,21 +1812,31 @@ impl App {
         true
     }
 
-    /// Presses Backspace `del` times and types `typed`, for as long as `steady` says so.
-    /// Some(n) when it was stopped after n Backspaces, 0 being before anything changed.
-    fn type_edit<'t>(&self, del: usize, typed: &str, steady: desk::GoOn<'_, 't>) -> anyhow::Result<Option<usize>> {
+    /// Deletes `delete`, which stands right before the caret, and types `typed`, for as long as
+    /// `steady` says so. Some(n) when it was stopped after n Backspaces, 0 being before anything
+    /// changed.
+    fn type_edit<'t>(&self, delete: &str, typed: &str, steady: desk::GoOn<'_, 't>) -> anyhow::Result<Option<usize>> {
+        let del = delete.chars().count();
         let mode = fix_inject_mode();
-        if mode == "keys" && self.key_gap().is_none() {
-            return self.desk.retype(del, typed, steady);
+        if mode == "keys" {
+            if self.key_gap().is_zero() {
+                return self.desk.retype(del, typed, steady);
+            }
+            match self.desk.put(delete, typed, steady) {
+                Some(Put::In) => return Ok(None),
+                Some(Put::NotIn) => return Ok(Some(0)),
+                Some(Put::Unsure) => return Ok(Some(del.max(1))),
+                None => {}
+            }
         }
-        let gap = one_by_one();
-        let deleted = self.desk.backspace(del, if mode == "fast" { Gap::NONE } else { gap }, steady)?;
+        let gap = Duration::from_millis(fix_key_gap_ms());
+        let deleted = self.desk.backspace(del, if mode == "fast" { Duration::ZERO } else { gap }, steady)?;
         if deleted < del || steady().is_none() {
             return Ok(Some(deleted));
         }
         let done = match mode.as_str() {
-            "fast" => self.desk.type_text(typed, How::Unicode, Gap::NONE, steady),
-            "paste" => self.desk.type_text(typed, How::Paste, Gap::NONE, steady),
+            "fast" => self.desk.type_text(typed, How::Unicode, Duration::ZERO, steady),
+            "paste" => self.desk.type_text(typed, How::Paste, Duration::ZERO, steady),
             "slow" => self.desk.type_text(typed, How::Unicode, gap, steady),
             _ => self.desk.type_text(typed, How::Keys, gap, steady),
         }?;
@@ -1965,13 +1979,9 @@ impl App {
         let mut failed = false;
         let swallow = self.swallow.clone();
         let arrived = self.arrived;
-        let mut late = 0;
         for (c, number, window, at) in keys {
             swallow.keep_hold();
-            // A key that changes nothing, such as Backspace held down in an empty field, is
-            // waited for in vain. More of them must not come in faster than they go out.
-            let gap = if late < 2 { self.key_gap() } else { self.key_gap().without_asking() };
-            let since = self.desk.now();
+            let gap = self.key_gap();
             let elsewhere = Cell::new(false);
             let desk = self.desk.clone();
             let mine = || {
@@ -1987,7 +1997,6 @@ impl App {
                 '\u{8}' => self.desk.backspace(1, gap, &mine).map(|n| n == 1),
                 _ => self.desk.type_text(c.encode_utf8(&mut [0; 4]), How::Keys, gap, &mine),
             };
-            late += u32::from(self.desk.now() - since >= ARRIVES_WITHIN);
             if elsewhere.get() {
                 log::warn!("a held key was dropped: its window is no longer in front");
             }
@@ -2789,7 +2798,7 @@ fn give_back(keys: &str, window: isize, time: Duration) {
     // With a gap for apps that lose keys in a burst, as far as there is time for it. A key
     // itself takes some 4 ms.
     let each = time / keys.chars().count().max(1) as u32;
-    let gap = Gap::fixed(each.saturating_sub(Duration::from_millis(4)).min(Duration::from_millis(fix_key_gap_ms())));
+    let gap = each.saturating_sub(Duration::from_millis(4)).min(Duration::from_millis(fix_key_gap_ms()));
     for c in keys.chars() {
         let sent = match c {
             '\u{8}' => cc_inject::backspace_slow(1, gap, there).map(|n| n == 1),
@@ -2813,16 +2822,6 @@ fn fix_inject_mode() -> String {
 fn fix_pre_delay_ms() -> u64 {
     static D: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *D.get_or_init(|| std::env::var("CC_FIX_PRE_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(40))
-}
-
-/// How long a key that goes in by itself is waited for at most, in a field that tells when it
-/// has arrived.
-const ARRIVES_WITHIN: Duration = Duration::from_millis(100);
-
-/// The gap where keys must not come in one burst.
-fn one_by_one() -> Gap {
-    let usual = Duration::from_millis(fix_key_gap_ms());
-    Gap::until_in(usual, ARRIVES_WITHIN.max(usual))
 }
 
 /// Gap between injected keys that must not come in one burst (CC_FIX_KEY_GAP_MS, default 12).

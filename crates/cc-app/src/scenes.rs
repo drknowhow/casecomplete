@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use anyhow::Result;
 use cc_context::{FocusInfo, Rect};
 use cc_hook::{next_word, Press, Router, Turn, Typed};
-use cc_inject::Gap;
+use cc_inject::Put;
 use cc_overlay::Painted;
 
 use super::*;
@@ -55,6 +55,8 @@ struct Field {
     hides_spaces: bool,
     caret_known: bool,
     password: bool,
+    /// It takes text without keys, as the Notepad of Windows 11 does.
+    takes_text: bool,
     /// Shortcuts that reached it.
     shortcuts: Vec<Key>,
 }
@@ -71,6 +73,7 @@ fn field(window: isize, element: u64, exe: &'static str) -> Field {
         hides_spaces: false,
         caret_known: true,
         password: false,
+        takes_text: false,
         shortcuts: Vec::new(),
     }
 }
@@ -135,6 +138,9 @@ struct Sim {
     /// It knows how this goes on, and is sure of it.
     knows: Cell<&'static str>,
     slow: Cell<bool>,
+    /// What went in without keys, and what the app is told about it.
+    put_in: RefCell<Vec<(String, String)>>,
+    put_ends: Cell<Put>,
     meanwhile: RefCell<VecDeque<(When, Happening)>>,
 }
 
@@ -349,27 +355,43 @@ impl Desk for Sim {
         }
         Ok(None)
     }
-    fn backspace<'t>(&self, n: usize, gap: Gap, go_on: GoOn<'_, 't>) -> Result<usize> {
+    fn put<'t>(&self, delete: &str, text: &str, go_on: GoOn<'_, 't>) -> Option<Put> {
+        if !self.fields.borrow()[self.focus.get()].takes_text {
+            return None;
+        }
+        let Some(turn) = go_on() else { return Some(Put::NotIn) };
+        let ends = self.put_ends.get();
+        self.send(turn, || {
+            let field = &mut self.fields.borrow_mut()[self.focus.get()];
+            assert!(field.text.ends_with(delete), "{:?} has no {delete:?} at its end", field.text);
+            if ends == Put::In {
+                field.text.truncate(field.text.len() - delete.len());
+                field.text.push_str(text);
+            }
+        });
+        self.put_in.borrow_mut().push((delete.into(), text.into()));
+        self.happens(When::Typed);
+        Some(ends)
+    }
+    fn backspace<'t>(&self, n: usize, gap: Duration, go_on: GoOn<'_, 't>) -> Result<usize> {
         for done in 0..n {
             let Some(turn) = go_on() else { return Ok(done) };
-            let changes = !self.fields.borrow()[self.focus.get()].text.is_empty();
             self.send(turn, || self.reach_app(Plain(BACK)));
-            let (arrived, never) = gap.lasts();
-            self.pass(if changes { arrived } else { never });
+            self.pass(gap);
             self.typed_for_user(n);
             self.happens(When::Typed);
         }
         Ok(n)
     }
-    fn type_text<'t>(&self, text: &str, _how: How, gap: Gap, go_on: GoOn<'_, 't>) -> Result<bool> {
+    fn type_text<'t>(&self, text: &str, _how: How, gap: Duration, go_on: GoOn<'_, 't>) -> Result<bool> {
         let key = |c| self.reach_app(if c == '\n' { Plain(ENTER) } else { Char(c) });
-        let pieces = if gap.is_none() { cc_inject::pieces(text) } else { text.split_inclusive(|_| true).collect() };
+        let pieces = if gap.is_zero() { cc_inject::pieces(text) } else { text.split_inclusive(|_| true).collect() };
         for piece in pieces {
             let Some(turn) = go_on() else { return Ok(false) };
             self.send(turn, || piece.chars().for_each(key));
             self.typed_for_user(text.chars().count());
-            if !gap.is_none() {
-                self.pass(gap.lasts().0);
+            if !gap.is_zero() {
+                self.pass(gap);
                 self.happens(When::Typed);
             }
         }
@@ -497,6 +519,8 @@ fn scene(fields: Vec<Field>) -> Scene {
         opinion: RefCell::default(),
         knows: Cell::new(""),
         slow: Cell::new(false),
+        put_in: Default::default(),
+        put_ends: Cell::new(Put::In),
         meanwhile: RefCell::default(),
     });
     let store = Store::open(&dir.0.join("events.db")).unwrap();
@@ -512,6 +536,11 @@ fn scene(fields: Vec<Field>) -> Scene {
 
 fn notepad() -> Field {
     field(1, 1, "notepad.exe")
+}
+
+/// The Notepad of Windows 11.
+fn new_notepad() -> Field {
+    Field { takes_text: true, ..notepad() }
 }
 
 fn editor() -> Field {
@@ -650,7 +679,7 @@ fn ctrl_alt_z_undoes_the_last_fix_and_is_the_apps_otherwise() {
 
 #[test]
 fn keys_typed_while_a_fix_goes_in_come_after_it() {
-    for app in [editor(), notepad()] {
+    for app in [editor(), notepad(), new_notepad()] {
         for when in [When::Sleep, When::Read, When::Send, When::Typed] {
             let mut s = scene(vec![app.clone()]);
             s.types("so thhe");
@@ -663,19 +692,6 @@ fn keys_typed_while_a_fix_goes_in_come_after_it() {
             assert!(text.starts_with("so the cta "), "{} {when:?}: {text:?}", app.exe);
         }
     }
-}
-
-#[test]
-fn backspace_held_down_in_an_empty_field_does_not_hold_the_app_up() {
-    let mut s = scene(vec![notepad()]);
-    s.types("so thhe");
-    s.meanwhile(When::Typed, |sim| (0..40).for_each(|_| sim.press(Plain(BACK))));
-    let since = s.sim.now();
-    s.types(" ");
-    s.wait(300);
-    let took = s.sim.now() - since;
-    assert_eq!(s.sim.text(0), "");
-    assert!(took < Duration::from_millis(1500), "{took:?}");
 }
 
 #[test]
@@ -721,6 +737,49 @@ fn another_window_or_control_that_gets_the_focus_during_a_slow_fix_stops_it() {
 }
 
 #[test]
+fn notepad_gets_a_fix_and_a_word_without_keys() {
+    let mut s = scene(vec![new_notepad()]);
+    s.types("so thhe ");
+    s.wait(300);
+    assert_eq!(s.sim.text(0), "so the ");
+    s.press(CtrlAlt(Z));
+    s.wait(300);
+    assert_eq!(s.sim.text(0), "so thhe ", "and the undo of it");
+    let mut s = scene(vec![new_notepad()]);
+    s.sim.knows.set("the quick brown fox");
+    s.types("the quick ");
+    s.wait(400);
+    s.press(Plain(TAB));
+    s.wait(400);
+    s.types(" f");
+    assert_eq!(s.sim.text(0), "the quick brown f");
+    let put_in = s.sim.put_in.borrow();
+    assert!(matches!(&put_in[..], [(none, word)] if none.is_empty() && word.trim() == "brown"), "{put_in:?}");
+}
+
+#[test]
+fn what_did_not_go_into_notepad_is_not_taken_for_text() {
+    for ends in [Put::NotIn, Put::Unsure] {
+        let mut s = scene(vec![new_notepad()]);
+        s.sim.put_ends.set(ends);
+        s.types("so thhe ");
+        s.wait(600);
+        assert_eq!((s.sim.text(0).as_str(), s.app.shadow.text()), ("so thhe ", "so thhe "), "{ends:?}");
+        s.sim.put_ends.set(Put::In);
+        s.types("andd ");
+        s.wait(300);
+        assert_eq!(s.sim.text(0), "so thhe and ", "{ends:?}: and fixing goes on");
+        let mut s = scene(vec![new_notepad()]);
+        s.sim.put_ends.set(ends);
+        s.sim.knows.set("the quick brown fox");
+        s.types("the quick ");
+        s.wait(400);
+        s.press(Plain(TAB));
+        assert!(s.sim.put_in.borrow().len() == 1 && !s.app.shadow.text().contains("brown"), "{ends:?}");
+    }
+}
+
+#[test]
 fn a_click_during_a_long_fix_does_not_get_the_rest_of_it() {
     let long = "with kind regards from all of us here at the office in the old town";
     let mut ends = std::collections::BTreeSet::new();
@@ -752,7 +811,7 @@ fn an_undo_belongs_to_its_window() {
 
 #[test]
 fn keys_held_while_the_app_is_stuck_are_typed_once_and_in_order() {
-    for app in [editor(), notepad()] {
+    for app in [editor(), notepad(), new_notepad()] {
         for when in [When::Sleep, When::Read, When::Typed] {
             let mut s = scene(vec![app.clone()]);
             s.types("so thhe");
@@ -779,7 +838,7 @@ fn keys_held_while_the_app_is_stuck_are_typed_once_and_in_order() {
 fn a_held_key_is_not_overtaken_while_it_is_being_typed() {
     // The app gets stuck between taking a key for typing and sending it, long enough for the
     // hook thread to want to type what is held.
-    for app in [editor(), notepad()] {
+    for app in [editor(), notepad(), new_notepad()] {
         for before in 0..4 {
             let mut s = scene(vec![app.clone()]);
             s.types("so thhe");
@@ -1838,7 +1897,7 @@ fn two_keys_at_once_do_not_both_count_for_one_word() {
 
 #[test]
 fn a_modifier_does_not_leave_half_an_undo() {
-    for app in [notepad(), editor()] {
+    for app in [notepad(), new_notepad(), editor()] {
         for modifier in [LSHIFT, LCTRL] {
             // After each Backspace and each letter, and before and after all of them.
             for keys_in in 0..14 {
@@ -2274,7 +2333,9 @@ fn no_key_is_lost_doubled_or_misplaced(seeds: std::ops::Range<u64>) {
         [("thhe", "the"), ("soo", "so"), ("cat", "cat"), ("wwith", "with"), ("quick", "quick"), ("andd", "and"), ("a", "a")];
     for seed in seeds {
         let mut dice = Dice(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(seed));
-        let mut s = scene(vec![editor(), field(2, 1, if seed % 2 == 0 { "notepad.exe" } else { "mail.exe" })]);
+        let mut s = scene(vec![editor(), [notepad(), field(2, 1, "mail.exe"), new_notepad()][(seed % 3) as usize].clone()]);
+        s.sim.fields.borrow_mut()[1].window = 2;
+        s.sim.fields.borrow_mut()[1].control = 2;
         let mut expected: [Vec<(&str, &str)>; 2] = Default::default();
         let mut at = 0;
         // Words are on offer all the time, and nobody takes them.
@@ -2452,8 +2513,8 @@ fn a_suggestion_goes_in_where_it_was_offered(seeds: std::ops::Range<u64>, words:
     let (mut taken, mut swallowed) = (0, 0);
     for seed in seeds {
         let mut dice = Dice(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(seed));
-        let mut s = scene(vec![editor()]);
         let slowly = seed % 2 == 0;
+        let mut s = scene(vec![Field { takes_text: seed % 4 == 0, ..editor() }]);
         if slowly {
             s.app.bursts_fail.insert("code.exe".into());
         }

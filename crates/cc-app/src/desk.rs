@@ -8,7 +8,7 @@ use anyhow::Result;
 use cc_context::{FocusInfo, Rect};
 use cc_engine::{Answer, Engine};
 use cc_hook::Turn;
-use cc_inject::Gap;
+use cc_inject::Put;
 use cc_overlay::{GhostStyle, Overlay, Painted};
 use cc_tray::{Tray, TrayEvent, TrayState};
 use cc_ui::UiServer;
@@ -47,10 +47,13 @@ pub trait Desk {
     /// Deletes `delete` characters and types `text`, at once unless it is long. None when it is
     /// in, else after how many Backspaces it was stopped.
     fn retype<'t>(&self, delete: usize, text: &str, go_on: GoOn<'_, 't>) -> Result<Option<usize>>;
+    /// Puts `text` in the place of `delete`, which stands right before the caret, in one go and
+    /// without keys. None for a field that takes only keys.
+    fn put<'t>(&self, delete: &str, text: &str, go_on: GoOn<'_, 't>) -> Option<Put>;
     /// Returns how many Backspaces went in.
-    fn backspace<'t>(&self, n: usize, gap: Gap, go_on: GoOn<'_, 't>) -> Result<usize>;
+    fn backspace<'t>(&self, n: usize, gap: Duration, go_on: GoOn<'_, 't>) -> Result<usize>;
     /// False when it was stopped.
-    fn type_text<'t>(&self, text: &str, how: How, gap: Gap, go_on: GoOn<'_, 't>) -> Result<bool>;
+    fn type_text<'t>(&self, text: &str, how: How, gap: Duration, go_on: GoOn<'_, 't>) -> Result<bool>;
 
     /// Returns its number for `painted`.
     fn show_ghost(&self, text: &str, x: i32, y: i32, style: &GhostStyle) -> u64;
@@ -125,10 +128,13 @@ impl Desk for Windows {
     fn retype<'t>(&self, delete: usize, text: &str, go_on: GoOn<'_, 't>) -> Result<Option<usize>> {
         cc_inject::retype(delete, text, go_on)
     }
-    fn backspace<'t>(&self, n: usize, gap: Gap, go_on: GoOn<'_, 't>) -> Result<usize> {
+    fn put<'t>(&self, delete: &str, text: &str, go_on: GoOn<'_, 't>) -> Option<Put> {
+        cc_inject::put(delete, text, go_on)
+    }
+    fn backspace<'t>(&self, n: usize, gap: Duration, go_on: GoOn<'_, 't>) -> Result<usize> {
         cc_inject::backspace_slow(n, gap, go_on)
     }
-    fn type_text<'t>(&self, text: &str, how: How, gap: Gap, go_on: GoOn<'_, 't>) -> Result<bool> {
+    fn type_text<'t>(&self, text: &str, how: How, gap: Duration, go_on: GoOn<'_, 't>) -> Result<bool> {
         match how {
             How::Keys => cc_inject::type_text_keys(text, gap, go_on),
             How::Unicode => cc_inject::type_text_slow(text, gap, go_on),
