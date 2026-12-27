@@ -839,6 +839,7 @@ name = "cc-hook"
 version = "0.1.5"
 dependencies = [
  "anyhow",
+ "cc-inject",
  "crossbeam-channel",
  "log",
  "windows 0.58.0",

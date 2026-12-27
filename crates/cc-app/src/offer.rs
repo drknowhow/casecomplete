@@ -1,5 +1,5 @@
-//! What became of one suggestion, for the counts. A suggestion counts from the moment it is
-//! drawn, and it is counted once, when nothing of it is left on the screen.
+//! What became of one suggestion, for the counts. A suggestion counts from the moment it is on
+//! the screen, and it is counted once, when nothing of it is left there.
 
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -23,15 +23,18 @@ pub enum Gone {
 
 #[derive(Debug, Default)]
 pub struct Offer {
-    /// All of it as far as the model has written it.
+    /// All of it as far as the model has written it. Places in it are counted in characters.
     pub text: String,
     pub confidence: f32,
-    /// From the last key to the first time it was drawn. None while it never was.
-    pub drawn_after: Option<Duration>,
-    /// Characters from the front that the user typed or took.
+    /// From the last key to the first time it was on the screen. None while it never was.
+    seen_after: Option<Duration>,
+    /// It has been on the screen up to here.
+    seen: usize,
+    /// The user typed or took it up to here.
     used: usize,
-    /// What was taken with Tab or Ctrl+Tab.
+    /// What was taken with Tab or Ctrl+Tab, and when last.
     taken: String,
+    taken_at: Option<Instant>,
     /// Where the taken text stands in the shadow, in characters.
     place: Range<usize>,
 }
@@ -40,22 +43,34 @@ pub struct Offer {
 #[derive(Debug, PartialEq)]
 pub struct Ended {
     pub outcome: Outcome,
-    /// The text the user took; all of the suggestion when they took none.
+    /// The text the user took; all that they saw of the suggestion when they took none.
     pub text: String,
     pub confidence: f32,
     pub latency_ms: u32,
-    /// Where the taken text stands in the shadow, in characters.
-    pub place: Range<usize>,
+    /// When text was last taken, and where all of it stands in the shadow, in characters.
+    pub taken: Option<(Instant, Range<usize>)>,
 }
 
 impl Offer {
+    /// It is on the screen up to character `end`, `after` the last key.
+    pub fn seen(&mut self, end: usize, after: Duration) {
+        self.seen = self.seen.max(end);
+        self.seen_after.get_or_insert(after);
+    }
+
+    /// How many characters the user sees that they have not typed or taken yet.
+    pub fn in_view(&self) -> usize {
+        self.seen.saturating_sub(self.used)
+    }
+
     /// The user typed its next character.
     pub fn typed_along(&mut self) {
         self.used += 1;
     }
 
     /// The user took `text`, which now ends at character `end` of the shadow.
-    pub fn take(&mut self, text: &str, end: usize) {
+    pub fn take(&mut self, text: &str, end: usize, now: Instant) {
+        self.taken_at = Some(now);
         let len = text.chars().count();
         if self.taken.is_empty() {
             self.place = end.saturating_sub(len)..end;
@@ -65,10 +80,17 @@ impl Offer {
         self.taken.push_str(text);
     }
 
-    /// None when it was never drawn: then it was no suggestion to the user.
+    /// The taken text when it ends at character `end` of the shadow, so that nothing was typed
+    /// after it.
+    pub fn taken_up_to(&self, end: usize) -> bool {
+        !self.taken.is_empty() && self.place.end == end
+    }
+
+    /// None when it was never on the screen: then it was no suggestion to the user.
     pub fn end(self, why: Gone) -> Option<Ended> {
-        let latency_ms = self.drawn_after?.as_millis() as u32;
-        let first_word = self.text[..ghost::next_word(&self.text)].trim_end().chars().count();
+        let latency_ms = self.seen_after?.as_millis() as u32;
+        let seen: String = self.text.chars().take(self.seen).collect();
+        let first_word = seen[..ghost::next_word(&seen)].trim_end().chars().count();
         let outcome = if !self.taken.is_empty() {
             Outcome::Accepted
         } else if first_word > 0 && self.used >= first_word {
@@ -78,8 +100,9 @@ impl Offer {
         } else {
             Outcome::Unknown
         };
-        let text = if outcome == Outcome::Accepted { self.taken } else { self.text };
-        Some(Ended { outcome, text, confidence: self.confidence, latency_ms, place: self.place })
+        let text = if outcome == Outcome::Accepted { self.taken } else { seen };
+        let taken = self.taken_at.map(|at| (at, self.place));
+        Some(Ended { outcome, text, confidence: self.confidence, latency_ms, taken })
     }
 }
 
@@ -107,7 +130,9 @@ mod tests {
     use super::*;
 
     fn drawn(text: &str) -> Offer {
-        Offer { text: text.into(), confidence: 0.5, drawn_after: Some(Duration::from_millis(140)), ..Offer::default() }
+        let mut offer = Offer { text: text.into(), confidence: 0.5, ..Offer::default() };
+        offer.seen(text.chars().count(), Duration::from_millis(140));
+        offer
     }
 
     fn outcome(offer: Offer, why: Gone) -> Outcome {
@@ -117,6 +142,17 @@ mod tests {
     #[test]
     fn one_that_was_never_drawn_does_not_count() {
         assert!(Offer { text: " brown fox".into(), ..Offer::default() }.end(Gone::PassedOver).is_none());
+    }
+
+    #[test]
+    fn only_what_was_on_the_screen_counts() {
+        let mut offer = Offer { text: "brown fox".into(), ..Offer::default() };
+        offer.seen(5, Duration::from_millis(140));
+        offer.typed_along();
+        offer.text.push_str(" jumps");
+        assert_eq!(offer.in_view(), 4);
+        let ended = offer.end(Gone::PassedOver).unwrap();
+        assert_eq!((ended.text.as_str(), ended.latency_ms, ended.taken), ("brown", 140, None));
     }
 
     #[test]
@@ -141,11 +177,14 @@ mod tests {
     fn only_what_was_taken_is_counted_as_taken() {
         let mut offer = drawn(" brown fox jumps");
         offer.typed_along();
-        offer.take("brown ", 16);
-        offer.take("fox ", 20);
+        let now = Instant::now();
+        offer.take("brown ", 16, now);
+        offer.take("fox ", 20, now);
+        assert!(offer.taken_up_to(20) && !offer.taken_up_to(16));
         let ended = offer.end(Gone::PassedOver).unwrap();
         assert_eq!((ended.outcome, ended.text.as_str(), ended.latency_ms), (Outcome::Accepted, "brown fox ", 140));
-        let taken = Taken { event_id: 1, since: Instant::now(), place: ended.place };
+        let (since, place) = ended.taken.unwrap();
+        let taken = Taken { event_id: 1, since, place };
         assert!(!taken.deleted(15) && taken.deleted(14), "10 characters from 10 on");
     }
 }

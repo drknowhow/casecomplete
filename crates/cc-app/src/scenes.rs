@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use anyhow::Result;
 use cc_context::{FocusInfo, Rect};
 use cc_hook::{Press, Router, Stamped, Typed};
+use cc_overlay::Painted;
 
 use super::*;
 use crate::desk::GoOn;
@@ -20,13 +21,17 @@ const BACK: u32 = 0x08;
 const ESC: u32 = 0x1B;
 const HOME: u32 = 0x24;
 const CAPS: u32 = 0x14;
+const LCTRL: u32 = 0xA2;
+const Z: u32 = 0x5A;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Key {
     Char(char),
     Plain(u32),
     Ctrl(u32),
+    CtrlShift(u32),
     CtrlAlt(u32),
+    Alt(u32),
 }
 use Key::*;
 
@@ -56,11 +61,22 @@ enum When {
     Read,
     /// It waits.
     Sleep,
+    /// It may type, and has not yet.
+    Send,
     /// Right after a key of its own went in.
     Typed,
 }
 
 type Happening = Box<dyn FnOnce(&Sim)>;
+
+/// What becomes of the ghosts that the app draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Works,
+    /// They are still on their way.
+    Slow,
+    Fails,
+}
 
 struct Sim {
     router: Router,
@@ -69,6 +85,9 @@ struct Sim {
     focus: Cell<usize>,
     pointer_keys: Cell<bool>,
     ghost: RefCell<Option<String>>,
+    screen: Cell<Screen>,
+    asked: Cell<u64>,
+    painted: Cell<Painted>,
     requests: RefCell<Vec<u64>>,
     /// The model's view of a word, for every question.
     opinion: RefCell<Vec<(String, f32)>>,
@@ -90,19 +109,33 @@ impl Sim {
 
     /// The user presses a key.
     fn press(&self, key: Key) {
-        let (vk, ctrl, alt) = match key {
-            Char(_) => (0x41, false, false),
-            Plain(vk) => (vk, false, false),
-            Ctrl(vk) => (vk, true, false),
-            CtrlAlt(vk) => (vk, true, true),
+        let (vk, ctrl, alt, shift) = match key {
+            Char(_) => (0x41, false, false, false),
+            Plain(vk) => (vk, false, false, false),
+            Ctrl(vk) => (vk, true, false, false),
+            CtrlShift(vk) => (vk, true, false, true),
+            CtrlAlt(vk) => (vk, true, true, false),
+            Alt(vk) => (vk, false, true, false),
         };
         let now = self.hook_ms();
-        self.router.follow_caps(vk, true, now);
-        let press = Press { vk, ctrl, alt, win: false, window: self.foreground(), now };
+        self.router.follow(vk, true, now);
+        let press = Press { vk, ctrl, alt, win: false, shift, window: self.foreground(), now };
         let typed = || if let Char(c) = key { Typed::Text(c.into()) } else { Typed::Nothing };
         if !self.router.press(press, || self.pointer_keys.get(), typed) {
             self.reach_app(key);
         }
+        self.router.follow(vk, false, now);
+    }
+
+    /// The user clicks into a field.
+    fn click(&self, field: usize) {
+        self.router.click(self.foreground());
+        self.focus.set(field);
+    }
+
+    /// The hook thread types.
+    fn give_back(&self, keys: &str) {
+        keys.chars().for_each(|c| self.reach_app(if c == '\u{8}' { Plain(BACK) } else { Char(c) }));
     }
 
     fn reach_app(&self, key: Key) {
@@ -112,16 +145,14 @@ impl Sim {
             Plain(ENTER) => field.text.push('\n'),
             Plain(TAB) => field.text.push('\t'),
             Plain(BACK) => drop(field.text.pop()),
+            Plain(LCTRL) => {}
             other => field.shortcuts.push(other),
         }
     }
 
     /// The hook thread's timer, `later` than now.
     fn hook_timer(&self, later: u64) {
-        let keys = self.router.free_stuck_keys(cc_hook::now_ms() + later);
-        for c in keys.unwrap_or_default().chars() {
-            self.reach_app(if c == '\u{8}' { Plain(BACK) } else { Char(c) });
-        }
+        self.router.free_stuck_keys(cc_hook::now_ms() + later, self.foreground());
     }
 
     fn text(&self, field: usize) -> String {
@@ -179,32 +210,41 @@ impl Desk for Sim {
     fn alt_or_win_held(&self) -> bool {
         false
     }
-    fn retype(&self, delete: usize, text: &str, go_on: GoOn) -> Result<bool> {
-        if !go_on() {
-            return Ok(false);
-        }
+    fn retype<'t>(&self, delete: usize, text: &str, go_on: GoOn<'_, 't>) -> Result<bool> {
+        let Some(turn) = go_on() else { return Ok(false) };
+        self.happens(When::Send);
         (0..delete).for_each(|_| self.reach_app(Plain(BACK)));
         text.chars().for_each(|c| self.reach_app(Char(c)));
+        drop(turn);
         self.happens(When::Typed);
         Ok(true)
     }
-    fn backspace(&self, n: usize, gap: Duration, go_on: GoOn) -> Result<usize> {
+    fn backspace<'t>(&self, n: usize, gap: Duration, go_on: GoOn<'_, 't>) -> Result<usize> {
         for done in 0..n {
-            if !go_on() {
-                return Ok(done);
-            }
+            let Some(turn) = go_on() else { return Ok(done) };
+            self.happens(When::Send);
             self.reach_app(Plain(BACK));
+            drop(turn);
             self.pass(gap);
             self.happens(When::Typed);
         }
         Ok(n)
     }
-    fn type_text(&self, text: &str, _how: How, gap: Duration, go_on: GoOn) -> Result<bool> {
-        for (i, c) in text.chars().enumerate() {
-            if (i == 0 || !gap.is_zero()) && !go_on() {
-                return Ok(false);
+    fn type_text<'t>(&self, text: &str, _how: How, gap: Duration, go_on: GoOn<'_, 't>) -> Result<bool> {
+        let mut turn = None;
+        for c in text.chars() {
+            // In one piece when there is no gap.
+            if turn.is_none() {
+                turn = go_on();
+                if turn.is_none() {
+                    return Ok(false);
+                }
+                self.happens(When::Send);
             }
             self.reach_app(if c == '\n' { Plain(ENTER) } else { Char(c) });
+            if !gap.is_zero() {
+                turn = None;
+            }
             self.pass(gap);
             if !gap.is_zero() {
                 self.happens(When::Typed);
@@ -213,8 +253,25 @@ impl Desk for Sim {
         Ok(true)
     }
 
-    fn show_ghost(&self, text: &str, _x: i32, _y: i32, _style: &GhostStyle) {
-        *self.ghost.borrow_mut() = Some(text.into());
+    fn show_ghost(&self, text: &str, _x: i32, _y: i32, _style: &GhostStyle) -> u64 {
+        let number = self.asked.get() + 1;
+        self.asked.set(number);
+        let painted = self.painted.get();
+        match self.screen.get() {
+            Screen::Works => {
+                *self.ghost.borrow_mut() = Some(text.into());
+                self.painted.set(Painted { shown: number, at: Some(self.now()), ..painted });
+            }
+            Screen::Slow => {}
+            Screen::Fails => {
+                *self.ghost.borrow_mut() = None;
+                self.painted.set(Painted { failed: number, ..painted });
+            }
+        }
+        number
+    }
+    fn painted(&self) -> Painted {
+        self.painted.get()
     }
     fn show_underline(&self, _at: Rect, _fade_ms: u32) {}
     fn hide_overlay(&self) {
@@ -246,40 +303,57 @@ struct Scene {
     sim: Rc<Sim>,
     app: App,
     keys: Receiver<Stamped>,
-    dir: PathBuf,
+    /// Last, so that the app has closed its files when the folder goes.
+    _dir: TempDir,
 }
 
-impl Drop for Scene {
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> TempDir {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let name = format!("cc-scene-{}-{}-{}", std::process::id(), unix_ms(), N.fetch_add(1, Ordering::Relaxed));
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(profile_dir(&dir)).unwrap();
+        TempDir(dir)
+    }
+}
+
+impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
 /// The app with the model ready, and the first of `fields` in front.
 fn scene(fields: Vec<Field>) -> Scene {
-    static N: AtomicU32 = AtomicU32::new(0);
-    let dir = std::env::temp_dir().join(format!("cc-scene-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-    std::fs::create_dir_all(profile_dir(&dir)).unwrap();
+    let dir = TempDir::new();
     let (tx, keys) = unbounded();
     let swallow = Arc::new(SwallowState::default());
-    let sim = Rc::new(Sim {
-        router: Router::new(tx, swallow.clone()),
+    let sim = Rc::new_cyclic(|sim: &std::rc::Weak<Sim>| Sim {
+        router: Router::new(tx, swallow.clone(), {
+            let sim = sim.clone();
+            move |keys| sim.upgrade().unwrap().give_back(keys)
+        }),
         now: Cell::new(*START + Duration::from_secs(5)),
         fields: RefCell::new(fields),
         focus: Cell::new(0),
         pointer_keys: Cell::new(false),
         ghost: RefCell::default(),
+        screen: Cell::new(Screen::Works),
+        asked: Cell::new(0),
+        painted: Cell::default(),
         requests: RefCell::default(),
         opinion: RefCell::default(),
         meanwhile: RefCell::default(),
     });
-    let store = Store::open(&dir.join("events.db")).unwrap();
-    let app = App::new(sim.clone(), swallow, Settings::default(), store, &dir, Arc::default(), unbounded().1);
-    let mut scene = Scene { sim, app, keys, dir };
+    let store = Store::open(&dir.0.join("events.db")).unwrap();
+    let app = App::new(sim.clone(), swallow, Settings::default(), store, &dir.0, Arc::default(), unbounded().1);
+    let mut scene = Scene { sim, app, keys, _dir: dir };
     scene.app.on_engine(Event::Status(Status::Ready { model: DEFAULT_MODEL.into() }));
     scene.wait(200);
     // The user clicks into the field.
-    scene.sim.router.click();
+    scene.sim.click(0);
     scene.wait(300);
     scene
 }
@@ -378,25 +452,25 @@ fn a_typo_is_fixed_and_backspace_takes_the_fix_back() {
 fn ctrl_alt_z_undoes_the_last_fix_and_is_the_apps_otherwise() {
     let mut s = scene(vec![editor()]);
     s.types("so ");
-    s.press(CtrlAlt(VK_Z));
-    assert_eq!(s.sim.fields.borrow()[0].shortcuts, [CtrlAlt(VK_Z)], "nothing to undo");
+    s.press(CtrlAlt(Z));
+    assert_eq!(s.sim.fields.borrow()[0].shortcuts, [CtrlAlt(Z)], "nothing to undo");
     s.wait(300);
     s.types("thhe ");
     s.wait(8000);
-    s.press(CtrlAlt(VK_Z));
+    s.press(CtrlAlt(Z));
     assert_eq!(s.sim.text(0), "so thhe ", "also when Backspace no longer does");
-    s.press(CtrlAlt(VK_Z));
+    s.press(CtrlAlt(Z));
     s.wait(300);
     s.types("soo ");
     s.app.on_tray(TrayEvent::PauseMinutes(1));
-    s.press(CtrlAlt(VK_Z));
+    s.press(CtrlAlt(Z));
     assert_eq!(s.sim.fields.borrow()[0].shortcuts.len(), 3, "while paused it is not taken either");
 }
 
 #[test]
 fn keys_typed_while_a_fix_goes_in_come_after_it() {
     for app in [editor(), notepad()] {
-        for when in [When::Sleep, When::Read, When::Typed] {
+        for when in [When::Sleep, When::Read, When::Send, When::Typed] {
             let mut s = scene(vec![app.clone()]);
             s.types("so thhe");
             s.meanwhile(when, |sim| "cta".chars().for_each(|c| sim.press(Char(c))));
@@ -437,6 +511,19 @@ fn a_terminal_that_comes_to_the_front_gets_nothing_of_a_fix() {
 }
 
 #[test]
+fn a_window_that_comes_to_the_front_during_a_slow_fix_stops_it() {
+    for keys_in in 0..8 {
+        let mut s = scene(vec![notepad(), Field { text: "dear thhe ".into(), ..field(2, 1, "mail.exe") }]);
+        s.types("so thhe");
+        (0..keys_in).for_each(|_| s.meanwhile(When::Typed, |_| {}));
+        s.meanwhile(When::Typed, |sim| sim.focus.set(1));
+        s.types(" ");
+        s.wait(500);
+        assert_eq!(s.sim.text(1), "dear thhe ", "after {keys_in} keys");
+    }
+}
+
+#[test]
 fn an_undo_belongs_to_its_window() {
     let mut s = scene(vec![editor(), Field { text: "mail".into(), ..field(2, 1, "mail.exe") }]);
     s.types("so thhe ");
@@ -453,7 +540,7 @@ fn keys_held_while_the_app_is_stuck_are_typed_once_and_in_order() {
             s.types("so thhe");
             s.meanwhile(when, |sim| {
                 "ca".chars().for_each(|c| sim.press(Char(c)));
-                sim.hook_timer(500);
+                sim.hook_timer(0);
                 sim.press(Char('t'));
                 sim.hook_timer(5000);
                 sim.press(Char('s'));
@@ -468,6 +555,80 @@ fn keys_held_while_the_app_is_stuck_are_typed_once_and_in_order() {
             assert!(s.sim.text(0).ends_with("cats so "), "{} {when:?}: {:?}", app.exe, s.sim.text(0));
         }
     }
+}
+
+#[test]
+fn a_held_key_is_not_overtaken_while_it_is_being_typed() {
+    // The app gets stuck between taking a key for typing and sending it, long enough for the
+    // hook thread to want to type what is held.
+    for app in [editor(), notepad()] {
+        for before in 0..4 {
+            let mut s = scene(vec![app.clone()]);
+            s.types("so thhe");
+            s.meanwhile(When::Sleep, |sim| "abc".chars().for_each(|c| sim.press(Char(c))));
+            (0..before).for_each(|_| s.meanwhile(When::Send, |_| {}));
+            s.meanwhile(When::Send, |sim| sim.hook_timer(5000));
+            s.types(" ");
+            s.wait(500);
+            assert_eq!(s.sim.text(0), "so the abc", "{} {before}", app.exe);
+        }
+    }
+}
+
+#[test]
+fn held_keys_go_where_they_were_typed() {
+    type Overtakes = fn(&Sim);
+    let cases: [(&str, Overtakes, &str, &str); 4] = [
+        ("a click into another window", |sim| sim.click(1), "x", ""),
+        ("Tab", |sim| sim.press(Plain(TAB)), "x\t", ""),
+        ("Ctrl", |sim| sim.press(Plain(LCTRL)), "x", ""),
+        // Nobody can type into it any more, and the other one must not get it.
+        ("a window that comes to the front by itself", |sim| sim.focus.set(1), "", ""),
+    ];
+    for (name, overtakes, here, there) in cases {
+        for when in [When::Sleep, When::Read, When::Typed] {
+            let mut s = scene(vec![editor(), field(2, 1, "mail.exe")]);
+            s.types("so thhe");
+            s.meanwhile(when, move |sim| {
+                sim.press(Char('x'));
+                overtakes(sim);
+            });
+            s.types(" ");
+            s.wait(500);
+            let word = if when == When::Typed { "the" } else { "thhe" };
+            assert_eq!((s.sim.text(0), s.sim.text(1)), (format!("so {word} {here}"), there.to_string()), "{name}, {when:?}");
+        }
+    }
+}
+
+#[test]
+fn a_field_that_looks_the_same_is_not_taken_for_the_one_before() {
+    // Two fields of one page, which only their elements tell apart, end with the same words.
+    let page = |text: &str| Field { text: text.into(), ..field(1, 2, "chrome.exe") };
+    let mut s = scene(vec![field(1, 1, "chrome.exe"), page("so the ")]);
+    s.types("so thhe ");
+    s.switch_to(1);
+    s.press(Plain(BACK));
+    s.wait(300);
+    assert_eq!((s.sim.text(0).as_str(), s.sim.text(1).as_str()), ("so the ", "so the "), "undo");
+
+    let mut s = scene(vec![field(1, 1, "chrome.exe"), page("so thhe ")]);
+    s.types("so thhe");
+    s.meanwhile(When::Sleep, |sim| sim.focus.set(1));
+    s.types(" ");
+    s.wait(300);
+    assert_eq!((s.sim.text(0).as_str(), s.sim.text(1).as_str()), ("so thhe ", "so thhe "), "fix");
+}
+
+#[test]
+fn a_second_backspace_at_once_comes_after_the_undo() {
+    let mut s = scene(vec![editor()]);
+    s.types("so thhe ");
+    s.sim.press(Plain(BACK));
+    s.sim.press(Plain(BACK));
+    s.sim.press(Char('x'));
+    s.wait(500);
+    assert_eq!(s.sim.text(0), "so thhex");
 }
 
 #[test]
@@ -491,10 +652,10 @@ fn letters_that_steer_the_pointer_do_not_become_text() {
     s.types("so th");
     // The other program swallows Caps Lock and the letter after the hook has seen them.
     let now = s.sim.hook_ms();
-    s.sim.router.follow_caps(CAPS, true, now);
-    let press = Press { vk: 0x46, ctrl: false, alt: false, win: false, window: 1, now };
+    s.sim.router.follow(CAPS, true, now);
+    let press = Press { vk: 0x46, ctrl: false, alt: false, win: false, shift: false, window: 1, now };
     assert!(!s.sim.router.press(press, || true, || Typed::Text('h'.into())));
-    s.sim.router.follow_caps(CAPS, false, now);
+    s.sim.router.follow(CAPS, false, now);
     s.wait(300);
     s.types("e ");
     assert_eq!(s.sim.text(0), "so the ", "there was no `thhe` to fix");
@@ -515,6 +676,59 @@ fn a_suggestion_that_cannot_be_drawn_neither_counts_nor_takes_the_tab() {
     assert_eq!(s.sim.text(0), "the quick \t");
     s.types("x");
     assert_eq!(s.counts(), [0; 5]);
+}
+
+#[test]
+fn a_suggestion_that_does_not_reach_the_screen_neither_counts_nor_takes_the_tab() {
+    for screen in [Screen::Slow, Screen::Fails] {
+        let mut s = scene(vec![editor()]);
+        s.sim.screen.set(screen);
+        s.types("the quick ");
+        s.suggests("brown fox jumps");
+        s.done("brown fox jumps");
+        s.press(Plain(TAB));
+        assert_eq!(s.sim.text(0), "the quick \t", "{screen:?}");
+        s.types("x");
+        assert_eq!(s.counts(), [0; 5], "{screen:?}");
+    }
+}
+
+#[test]
+fn tab_takes_only_what_is_on_the_screen() {
+    let mut s = scene(vec![editor()]);
+    s.types("the quick ");
+    s.suggests("brown fox jumps");
+    s.sim.screen.set(Screen::Slow);
+    s.token(" over", 0.6);
+    s.token(" it", 0.6);
+    assert_eq!(s.ghost().as_deref(), Some("brown fox jumps"));
+    s.sim.screen.set(Screen::Works);
+    s.press(Plain(TAB));
+    assert_eq!(s.sim.text(0), "the quick brown fox jumps");
+    assert_eq!(s.ghost().as_deref(), Some(" over it"), "the rest is offered next");
+}
+
+#[test]
+fn a_ghost_that_can_no_longer_be_drawn_is_gone() {
+    let mut s = scene(vec![editor()]);
+    s.types("the quick ");
+    s.suggests("brown fox jumps");
+    s.sim.screen.set(Screen::Fails);
+    s.token(" over", 0.6);
+    s.press(Plain(TAB));
+    assert_eq!(s.sim.text(0), "the quick \t");
+    assert_eq!(s.counts(), [1, 0, 0, 0, 0], "it was on the screen before");
+}
+
+#[test]
+fn a_suggestion_is_not_drawn_into_another_field() {
+    let mut s = scene(vec![field(1, 1, "chrome.exe"), field(1, 2, "chrome.exe")]);
+    s.types("the quick ");
+    s.wait(200);
+    s.switch_to(1);
+    s.suggests("brown fox jumps");
+    s.done("brown fox jumps");
+    assert_eq!((s.ghost(), s.counts()), (None, [0; 5]));
 }
 
 #[test]
@@ -598,7 +812,7 @@ fn text_taken_and_deleted_again_counts_as_undone() {
     assert_eq!(s.counts(), [1, 0, 0, 1, 0]);
     s.types(". ");
     taken(&mut s);
-    s.press(Ctrl(VK_Z));
+    s.press(Ctrl(Z));
     assert_eq!(s.counts(), [2, 0, 0, 2, 0]);
     s.wait(300);
     s.types(". ");
@@ -606,6 +820,33 @@ fn text_taken_and_deleted_again_counts_as_undone() {
     s.wait(11_000);
     (0..12).for_each(|_| s.press(Plain(BACK)));
     assert_eq!(s.counts(), [3, 1, 0, 2, 0], "later it is ordinary editing");
+}
+
+#[test]
+fn only_an_undo_of_the_app_counts_as_undone() {
+    let taken = |s: &mut Scene, key| {
+        s.types("the quick ");
+        s.suggests("brown fox jumps");
+        s.press(key);
+    };
+    for (key, undone) in [(Ctrl(Z), 1), (Alt(Z), 0), (CtrlShift(Z), 0)] {
+        let mut s = scene(vec![editor()]);
+        taken(&mut s, Plain(TAB));
+        s.press(key);
+        assert_eq!(s.counts(), [1, 1 - undone, 0, undone, 0], "{key:?}");
+        // One word taken, and the rest still on show.
+        let mut s = scene(vec![editor()]);
+        taken(&mut s, Ctrl(TAB));
+        s.press(key);
+        assert_eq!(s.counts(), [1, 1 - undone, 0, undone, 0], "a word, {key:?}");
+    }
+    let mut s = scene(vec![editor()]);
+    taken(&mut s, Plain(TAB));
+    s.wait(200);
+    s.suggests("jumps over the dog");
+    assert!(s.ghost().is_some());
+    (0..12).for_each(|_| s.press(Plain(BACK)));
+    assert_eq!(s.counts(), [2, 0, 0, 1, 1], "also when another suggestion was on show in between");
 }
 
 #[test]
@@ -693,7 +934,7 @@ fn no_key_is_lost_doubled_or_misplaced(seeds: std::ops::Range<u64>) {
                     at = 1 - at;
                     s.switch_to(at);
                     if dice.roll(2) == 0 {
-                        s.sim.router.click();
+                        s.sim.click(at);
                     }
                 }
                 2 => s.sim.router.wheel(),

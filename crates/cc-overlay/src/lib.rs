@@ -28,8 +28,8 @@
 //!   in a batch, so streaming updates never queue up stale frames.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -104,8 +104,21 @@ const UNDERLINE_PIXEL: u32 = 0xFF00_0000 | (0x3A << 16) | (0x7B << 8) | 0xD5;
 /// Upper bound on any surface dimension, as a guard against absurd input.
 const MAX_DIM: i32 = 16_384;
 
+/// What became of the ghosts asked for, by the number that [`Overlay::show_ghost`] returned.
+/// One that was hidden or replaced before its turn is in neither.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Painted {
+    /// The last one on the screen, and when it got there.
+    pub shown: u64,
+    pub at: Option<Instant>,
+    /// The last one that could not be drawn. Nothing is on the screen then.
+    pub failed: u64,
+}
+
 pub struct Overlay {
     tx: Sender<Cmd>,
+    asked: AtomicU64,
+    painted: Arc<Mutex<Painted>>,
     wake_pending: Arc<AtomicBool>,
     /// Ghost window handle, used as the wake target. Stored as an integer so `Overlay` is
     /// `Send + Sync`; the window itself is only touched on the overlay thread.
@@ -124,12 +137,16 @@ impl Overlay {
         let (ready_tx, ready_rx) = crossbeam_channel::bounded::<anyhow::Result<isize>>(1);
         let wake_pending = Arc::new(AtomicBool::new(false));
         let thread_wake = Arc::clone(&wake_pending);
+        let painted = Arc::new(Mutex::new(Painted::default()));
+        let thread_painted = Arc::clone(&painted);
         let thread = std::thread::Builder::new()
             .name("cc-overlay".into())
-            .spawn(move || overlay_thread(rx, thread_wake, ready_tx))
+            .spawn(move || overlay_thread(rx, thread_wake, thread_painted, ready_tx))
             .context("spawning overlay thread")?;
         match ready_rx.recv() {
-            Ok(Ok(wake_hwnd)) => Ok(Overlay { tx, wake_pending, wake_hwnd, thread: Some(thread) }),
+            Ok(Ok(wake_hwnd)) => {
+                Ok(Overlay { tx, asked: AtomicU64::new(0), painted, wake_pending, wake_hwnd, thread: Some(thread) })
+            }
             Ok(Err(e)) => {
                 let _ = thread.join();
                 Err(e)
@@ -141,8 +158,15 @@ impl Overlay {
         }
     }
 
-    pub fn show_ghost(&self, text: &str, x: i32, y: i32, style: &GhostStyle) {
-        self.send(Cmd::Ghost(GhostReq { text: text.to_owned(), x, y, style: style.clone() }));
+    /// Returns the number of this ghost, for [`Overlay::painted`]. They count up from 1.
+    pub fn show_ghost(&self, text: &str, x: i32, y: i32, style: &GhostStyle) -> u64 {
+        let number = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
+        self.send(Cmd::Ghost(GhostReq { number, text: text.to_owned(), x, y, style: style.clone() }));
+        number
+    }
+
+    pub fn painted(&self) -> Painted {
+        *self.painted.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn show_underline(&self, rect: Rect, fade_ms: u32) {
@@ -189,6 +213,7 @@ enum Cmd {
 }
 
 struct GhostReq {
+    number: u64,
     text: String,
     x: i32,
     y: i32,
@@ -198,6 +223,7 @@ struct GhostReq {
 fn overlay_thread(
     rx: Receiver<Cmd>,
     wake_pending: Arc<AtomicBool>,
+    painted: Arc<Mutex<Painted>>,
     ready: Sender<anyhow::Result<isize>>,
 ) {
     // Windows created on this thread get physical-pixel coordinates even if the process-wide
@@ -214,7 +240,7 @@ fn overlay_thread(
     };
     let _ = ready.send(Ok(state.ghost.hwnd.0 as isize));
     drop(ready);
-    unsafe { state.run(&rx, &wake_pending) };
+    unsafe { state.run(&rx, &wake_pending, &painted) };
     // `state` drops here: windows destroyed, GDI objects released.
 }
 
@@ -459,7 +485,7 @@ impl State {
         Ok(State { d2d, dwrite, target: None, format: None, ghost, underline, fade: None })
     }
 
-    unsafe fn run(&mut self, rx: &Receiver<Cmd>, wake_pending: &AtomicBool) {
+    unsafe fn run(&mut self, rx: &Receiver<Cmd>, wake_pending: &AtomicBool, painted: &Mutex<Painted>) {
         let mut msg = MSG::default();
         loop {
             // 0 = WM_QUIT, -1 = error; either way the loop is over.
@@ -469,7 +495,7 @@ impl State {
             if msg.message == WM_APP_WAKE {
                 // Clear before draining: a command sent after this point posts a new wake.
                 wake_pending.store(false, Ordering::SeqCst);
-                if !self.drain(rx) {
+                if !self.drain(rx, painted) {
                     break;
                 }
                 continue;
@@ -487,7 +513,7 @@ impl State {
 
     /// Applies every queued command in order. Only the newest ghost in the batch is rendered.
     /// Returns false when the overlay should shut down.
-    unsafe fn drain(&mut self, rx: &Receiver<Cmd>) -> bool {
+    unsafe fn drain(&mut self, rx: &Receiver<Cmd>, painted: &Mutex<Painted>) -> bool {
         let mut ghost: Option<GhostReq> = None;
         let mut keep_running = true;
         loop {
@@ -513,9 +539,15 @@ impl State {
             }
         }
         if let Some(req) = ghost {
-            if let Err(e) = self.show_ghost(&req) {
-                log::warn!("cc-overlay: ghost render failed: {e:#}");
-                self.ghost.hide();
+            let result = self.show_ghost(&req);
+            let mut painted = painted.lock().unwrap_or_else(|e| e.into_inner());
+            match result {
+                Ok(()) => *painted = Painted { shown: req.number, at: Some(Instant::now()), ..*painted },
+                Err(e) => {
+                    log::warn!("cc-overlay: ghost render failed: {e:#}");
+                    self.ghost.hide();
+                    painted.failed = req.number;
+                }
             }
         }
         keep_running
