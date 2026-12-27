@@ -1,4 +1,5 @@
-//! Text injection via SendInput. Called from a worker thread, never the hook thread.
+//! Text injection via SendInput. Called from a worker thread, and from the hook thread for keys
+//! that have to go in before what is about to pass.
 //!
 //! Contract:
 //! - `type_text`: KEYEVENTF_UNICODE key down/up pairs in one SendInput call. '\n' is sent as
@@ -27,15 +28,27 @@ pub const INJECT_TAG: usize = 0x4343_4F4D; // "CCOM"
 /// let go of the key meanwhile.
 pub const CTRL_BACK_TAG: usize = 0x4343_4F42; // "CCOB"
 
+/// Marks in `dwExtraInfo` the keys that [`Turn::sends`] was told of.
+pub const TURN_BIT: usize = 1 << 32;
+
+/// What a caller's `go_on` gives for the time that keys go in.
+pub trait Turn {
+    /// These records are sent next, in one call. Windows does not keep them together: a click
+    /// can come in between.
+    fn sends(&self, _records: &mut [INPUT]) {}
+}
+
+impl Turn for () {}
+
 /// Maximum number of INPUT records passed to one SendInput call by `send`.
 const MAX_BATCH: usize = 64;
 
 pub fn type_text(text: &str) -> anyhow::Result<()> {
-    send_as_text(unicode_inputs(text))
+    send_as_text(unicode_inputs(text), &())
 }
 
 pub fn backspace(n: usize) -> anyhow::Result<()> {
-    send_as_text(backspace_inputs(n))
+    send_as_text(backspace_inputs(n), &())
 }
 
 pub fn select_back(n: usize) -> anyhow::Result<()> {
@@ -48,17 +61,16 @@ pub fn press(vk: u16, ctrl: bool, shift: bool, alt: bool) -> anyhow::Result<()> 
 
 /// `type_text` with `gap` between keys, for apps that reorder bursts. `gap` and `go_on` are
 /// those of [`type_text_keys`].
-pub fn type_text_slow<G>(text: &str, gap: std::time::Duration, go_on: impl Fn() -> Option<G>) -> anyhow::Result<bool> {
-    let burst = if gap.is_zero() { 2 * PIECE } else { 2 };
-    send_while(unicode_inputs(text).chunks(burst).map(<[INPUT]>::to_vec).collect(), gap, go_on)
+pub fn type_text_slow<G: Turn>(text: &str, gap: std::time::Duration, go_on: impl Fn() -> Option<G>) -> anyhow::Result<bool> {
+    send_while(bursts(text, gap), gap, go_on, unicode_inputs)
 }
 
 /// `backspace` one key at a time with `gap` between keys, for as long as `go_on` says so
 /// before each: `go_on` as in [`type_text_keys`]. Returns how many went in.
-pub fn backspace_slow<G>(n: usize, gap: std::time::Duration, go_on: impl Fn() -> Option<G>) -> anyhow::Result<usize> {
+pub fn backspace_slow<G: Turn>(n: usize, gap: std::time::Duration, go_on: impl Fn() -> Option<G>) -> anyhow::Result<usize> {
     for done in 0..n {
         let Some(turn) = go_on() else { return Ok(done) };
-        backspace(1)?;
+        send_as_text(backspace_inputs(1), &turn)?;
         drop(turn);
         std::thread::sleep(gap);
     }
@@ -71,14 +83,13 @@ pub fn backspace_slow<G>(n: usize, gap: std::time::Duration, go_on: impl Fn() ->
 /// it in bursts, one for each of its [`pieces`]. Goes on only while `go_on` returns something:
 /// asked before each burst, else before each character. What it returns is kept until that
 /// burst or character is in. False when it was stopped.
-pub fn type_text_keys<G>(text: &str, gap: std::time::Duration, go_on: impl Fn() -> Option<G>) -> anyhow::Result<bool> {
-    let keys = text_inputs(text);
-    send_while(if gap.is_zero() { bursts(text, keys) } else { keys }, gap, go_on)
+pub fn type_text_keys<G: Turn>(text: &str, gap: std::time::Duration, go_on: impl Fn() -> Option<G>) -> anyhow::Result<bool> {
+    send_while(bursts(text, gap), gap, go_on, text_inputs)
 }
 
 /// About how many characters go in as one piece. Every program with a keyboard hook is asked
-/// about each event, one after the other, so a character takes 2 ms and more; a click of the
-/// user waits for the piece that is just going in, and Windows does not let it wait for long.
+/// about each event, one after the other, so a character takes 2 ms and more. The rest of the
+/// piece has to go in ahead of a click of the user, which Windows does not let wait for long.
 const PIECE: usize = 16;
 
 /// Cuts `text` after spaces into pieces of at most `PIECE` characters, longer words apart.
@@ -97,38 +108,42 @@ pub fn pieces(text: &str) -> Vec<&str> {
     pieces
 }
 
-/// The records of the characters of `text`, put together for each of its pieces.
-fn bursts(text: &str, keys: Vec<Vec<INPUT>>) -> Vec<Vec<INPUT>> {
-    let mut keys = keys.into_iter();
-    pieces(text).into_iter().map(|piece| keys.by_ref().take(piece.chars().count()).flatten().collect()).collect()
+/// What of `text` goes in at once: a piece, or one character when there is to be a `gap`.
+fn bursts(text: &str, gap: std::time::Duration) -> Vec<&str> {
+    if gap.is_zero() { pieces(text) } else { text.split_inclusive(|_| true).collect() }
 }
 
 /// Deletes `n` characters before the caret and types `text`, as real key presses in one piece:
 /// neither a key nor a click of the user can come in between. `go_on` is asked right before.
 /// False when it said no.
-pub fn retype<G>(n: usize, text: &str, go_on: impl Fn() -> Option<G>) -> anyhow::Result<bool> {
-    let mut keys = vec![backspace_inputs(n)];
-    keys.extend(text_inputs(text));
-    send_while(vec![keys.concat()], std::time::Duration::ZERO, go_on)
+pub fn retype<G: Turn>(n: usize, text: &str, go_on: impl Fn() -> Option<G>) -> anyhow::Result<bool> {
+    let records = |text: &str| [backspace_inputs(n), text_inputs(text)].concat();
+    send_while(vec![text], std::time::Duration::ZERO, go_on, records)
 }
 
-/// Sends `bursts` one after the other with `gap` between them. The records are ready by then,
-/// so nothing slow comes between `go_on` and its burst.
-fn send_while<G>(bursts: Vec<Vec<INPUT>>, gap: std::time::Duration, go_on: impl Fn() -> Option<G>) -> Result<bool> {
-    for records in bursts {
+/// Sends the `records` of each of `bursts` one after the other, with `gap` between them. They
+/// are made once `go_on` has said yes, since they depend on whether Shift is held; that takes
+/// no time to speak of.
+fn send_while<G: Turn>(
+    bursts: Vec<&str>,
+    gap: std::time::Duration,
+    go_on: impl Fn() -> Option<G>,
+    records: impl Fn(&str) -> Vec<INPUT>,
+) -> Result<bool> {
+    for burst in bursts {
         let Some(turn) = go_on() else { return Ok(false) };
-        send_as_text(records)?;
+        send_as_text(records(burst), &turn)?;
         drop(turn);
         std::thread::sleep(gap);
     }
     Ok(true)
 }
 
-/// The records of `text` as real key presses, one character each.
-fn text_inputs(text: &str) -> Vec<Vec<INPUT>> {
+/// The records of `text` as real key presses, for the layout and the modifiers of now.
+fn text_inputs(text: &str) -> Vec<INPUT> {
     let (layout, live) = (foreground_layout(), live_state());
     // SAFETY: VkKeyScanExW has no preconditions.
-    text.chars().map(|ch| char_inputs(ch, |unit| unsafe { VkKeyScanExW(unit, layout) }, live)).collect()
+    text.chars().flat_map(|ch| char_inputs(ch, |unit| unsafe { VkKeyScanExW(unit, layout) }, live)).collect()
 }
 
 fn foreground_layout() -> HKL {
@@ -170,15 +185,17 @@ pub fn alt_or_win_held() -> bool {
 }
 
 /// Sends `records` so that a held Ctrl does not turn them into shortcuts: it is let go of for
-/// them and put back down after them. All in one call, which no key of the user can split.
-fn send_as_text(records: Vec<INPUT>) -> Result<()> {
+/// them and put back down after them.
+fn send_as_text(mut records: Vec<INPUT>, turn: &impl Turn) -> Result<()> {
     let held: Vec<VIRTUAL_KEY> = [VK_LCONTROL, VK_RCONTROL].into_iter().filter(|ctrl| key_held(*ctrl)).collect();
     // With Alt down too it is AltGr, and Alt alone would make the text a menu shortcut.
-    if records.is_empty() || held.is_empty() || key_held(VK_MENU) {
-        return send_batch(&records);
+    let around = !records.is_empty() && !held.is_empty() && !key_held(VK_MENU);
+    if around {
+        records = around_ctrl(records, &held);
     }
-    let sent = send_batch(&around_ctrl(records, &held));
-    if sent.is_err() {
+    turn.sends(&mut records);
+    let sent = send_batch(&records);
+    if around && sent.is_err() {
         // Part of it may have gone in, without the end that puts Ctrl back down.
         let _ = send_batch(&ctrl_back(&held));
     }
@@ -247,7 +264,7 @@ pub(crate) fn char_inputs(ch: char, scan: impl Fn(u16) -> i16, live: Live) -> Ve
 /// bursts of KEYEVENTF_UNICODE input. Only plain text can be put back, so with anything else
 /// on the clipboard (a picture, files, formatted text) `text` is typed instead. `go_on` is
 /// asked right before the keys. False when it said no.
-pub fn paste_text<G>(text: &str, go_on: impl Fn() -> Option<G>) -> anyhow::Result<bool> {
+pub fn paste_text<G: Turn>(text: &str, go_on: impl Fn() -> Option<G>) -> anyhow::Result<bool> {
     if !clipboard::formats()?.iter().all(|f| clipboard::PLAIN.contains(f)) {
         return type_text_keys(text, std::time::Duration::ZERO, go_on);
     }
@@ -357,7 +374,8 @@ fn send(inputs: &[INPUT]) -> Result<()> {
     inputs.chunks(MAX_BATCH).try_for_each(send_batch)
 }
 
-fn send_batch(batch: &[INPUT]) -> Result<()> {
+/// Sends `records`, 64 at most, in one call.
+pub fn send_batch(batch: &[INPUT]) -> Result<()> {
     if batch.is_empty() {
         return Ok(());
     }
@@ -652,26 +670,23 @@ mod tests {
     }
 
     #[test]
-    fn a_burst_holds_the_keys_of_its_piece() {
-        // One record for each character, but none for the third.
-        let text = "brown fox jumps over the lazy dog";
-        let key = |i: usize, c: char| if i == 2 { vec![] } else { vec![unicode_event(c as u16, false)] };
-        let bursts = bursts(text, text.chars().enumerate().map(|(i, c)| key(i, c)).collect());
-        let typed = |burst: &Vec<INPUT>| burst.iter().map(|r| char::from(fields(r).1 as u8)).collect::<String>();
-        assert_eq!(bursts.iter().map(typed).collect::<Vec<_>>(), ["brwn fox jumps ", "over the lazy ", "dog"]);
-    }
-
-    #[test]
-    fn the_caller_is_asked_before_every_burst() {
+    fn the_caller_is_asked_before_the_records_of_every_burst_are_made() {
         // Without records nothing reaches the desktop the test runs on.
-        let asked = std::cell::Cell::new(0);
-        let twice = || {
-            asked.set(asked.get() + 1);
-            (asked.get() <= 2).then_some(())
-        };
-        for gap in [0, 1] {
-            assert!(!send_while(vec![Vec::new(); 5], std::time::Duration::from_millis(gap), twice).unwrap());
-            assert_eq!(asked.replace(0), 3, "stopped before the third one");
+        let text = "brown fox jumps over the lazy dog 😀";
+        for (gap, first, second) in [(0, "brown fox jumps ", "over the lazy "), (1, "b", "r")] {
+            let gap = std::time::Duration::from_millis(gap);
+            let done = std::cell::RefCell::new(Vec::new());
+            let twice = || {
+                done.borrow_mut().push("asked".to_string());
+                (done.borrow().len() < 5).then_some(())
+            };
+            let records = |burst: &str| {
+                done.borrow_mut().push(burst.into());
+                Vec::new()
+            };
+            assert!(!send_while(bursts(text, gap), gap, twice, records).unwrap());
+            assert_eq!(*done.borrow(), ["asked", first, "asked", second, "asked"]);
+            assert_eq!(bursts(text, gap).concat(), text);
         }
     }
 
