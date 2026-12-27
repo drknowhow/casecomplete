@@ -8,7 +8,8 @@
 - After another program has typed into your field, the field is read again at once, not only after your next key
 - A fix, its undo and a suggestion go only into the field they were made for, also when a web page has moved the cursor to another field of the same window by itself
 - Keys you type while a fix or a suggestion goes in stay in order with a click, a caret key, a shortcut or a Tab that follows at once, and go where you typed them. If another window comes to the front by itself in that moment, they are dropped instead of typed there
-- A click or a shortcut right after Tab stops a long suggestion after the word that is just going in. The rest of it could end up in the place you clicked
+- A click, a shortcut or Shift that comes while a fix goes in no longer lands in the middle of it: the fix is finished first. The rest of it, Backspaces included, could end up in the place you clicked
+- A click or a shortcut right after Tab stops a long suggestion after the next word or two, for the same reason
 - If the app gets stuck while it holds your keys during a fix, they are typed after about a second, in order and once
 - Pressing Backspace twice at once after a fix undoes it and then deletes a character. The second press used to be lost
 - Tab takes only the part of a suggestion that is on the screen, and is an ordinary Tab as long as nothing is

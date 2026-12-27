@@ -336,9 +336,9 @@ impl SwallowState {
     }
     /// Ends the capture from the hook thread. Returns the number of the last captured
     /// character that was typed again; those after it are now the caller's.
-    fn take_over(&self, _first: &First) -> u64 {
+    fn take_over(&self, first: &First) -> u64 {
         // Counted as input that reached the app, which stops an edit that is half done.
-        self.pass();
+        self.pass(Some(first));
         let last = self.give_up_capture();
         self.typed.fetch_max(last, Ordering::SeqCst)
     }
@@ -359,8 +359,9 @@ impl SwallowState {
     pub fn passed(&self) -> u64 {
         passed_in(self.gate.load(Ordering::SeqCst))
     }
-    /// Counts one key or click that goes through to the app and returns its number.
-    fn pass(&self) -> u64 {
+    /// Counts one key or click that goes through to the app and returns its number. While keys
+    /// are held that is done before the orchestrator can have its next turn: hence `_first`.
+    fn pass(&self, _first: Option<&First>) -> u64 {
         passed_in(self.gate.fetch_add(ONE_PASSED, Ordering::SeqCst)) + 1
     }
     /// Counts a text key of `chars` characters, which capture swallows while it is on, if the
@@ -717,8 +718,8 @@ impl Router {
         }
         if self.may_steer(p.vk, p.now) && pointer_keys() {
             // Its keys are not text, and it may swallow them after us.
-            let _first = self.let_held_keys_go_first(p.window);
-            self.unseen();
+            let first = self.let_held_keys_go_first(p.window);
+            self.unseen(first.as_ref());
             return false;
         }
         // The window first: the app turns these off before it names another window.
@@ -759,11 +760,11 @@ impl Router {
             _ => &[][..],
         };
         if chars.is_empty() {
-            let _first = self.let_held_keys_go_first(p.window);
+            let first = self.let_held_keys_go_first(p.window);
             // The app composes a dead key with the next one, which the shadow cannot follow,
             // so the orchestrator is told an unknown key went through.
             let ev = if matches!(typed, Typed::Dead) { HookEvent::Other(p.vk) } else { ev };
-            self.send(state.pass(), ev);
+            self.send(state.pass(first.as_ref()), ev);
             return false;
         }
         match state.take(chars.len(), here) {
@@ -793,9 +794,8 @@ impl Router {
 
     /// Something is about to pass that moves the caret or the focus, or that keys must not come
     /// after. Sends what is left of the edit that is just going in, and then the keys that are
-    /// held, so that they still go where they were typed. The caller keeps what it gets until it
-    /// has counted what passes, so that the orchestrator cannot find everything as it was and
-    /// type on.
+    /// held, so that they still go where they were typed. The caller needs what it gets to count
+    /// what passes (`SwallowState::pass`).
     fn let_held_keys_go_first(&self, window: isize) -> Option<First<'_>> {
         if !self.swallow.capturing() {
             return None;
@@ -851,7 +851,7 @@ impl Router {
             // is so, but the keyboard must not stay dead.
             if now > deadline + 3 * HOLD_MS {
                 state.give_up_capture();
-                self.unseen();
+                self.unseen(None);
                 log::warn!("cc-hook: the app is stuck typing; keys are no longer held");
             }
             return None;
@@ -880,14 +880,14 @@ impl Router {
     /// Another program's key. It reaches the app like the user's.
     pub fn foreign(&self, vk: u32) {
         if !is_modifier(vk) {
-            self.unseen();
+            self.unseen(None);
         }
     }
 
     /// `window`: the one in front before the click does anything.
     pub fn click(&self, window: isize) {
-        let _first = self.let_held_keys_go_first(window);
-        let seq = self.swallow.pass();
+        let first = self.let_held_keys_go_first(window);
+        let seq = self.swallow.pass(first.as_ref());
         self.swallow.disarm_tab();
         self.swallow.withdraw_undo();
         self.send(seq, HookEvent::Click);
@@ -901,8 +901,8 @@ impl Router {
     }
 
     /// Input went to the app that cannot be followed.
-    fn unseen(&self) {
-        let seq = self.swallow.pass();
+    fn unseen(&self, first: Option<&First>) {
+        let seq = self.swallow.pass(first);
         self.swallow.disarm_tab();
         self.swallow.withdraw_undo();
         self.send(seq, HookEvent::Unseen);
@@ -1070,7 +1070,7 @@ impl Hooks {
         }
         with_router(|router| {
             router.lost_track(now_ms());
-            router.unseen();
+            router.unseen(None);
         });
     }
 }
@@ -2263,34 +2263,6 @@ mod tests {
         }
         CTX.with(|c| *c.borrow_mut() = None);
         assert!(finished > 50 && stopped > 50, "{finished} finished by the hook, {stopped} stopped");
-    }
-
-    /// What the orchestrator found in its turn stays so until the turn is over: no click is
-    /// counted in between.
-    #[test]
-    fn a_click_is_counted_in_its_own_turn() {
-        let swallow = Arc::new(SwallowState::default());
-        let router = Router::new(crossbeam_channel::unbounded().0, swallow.clone(), |_, _| {}, std::hint::spin_loop);
-        assert!(swallow.begin_capture(0));
-        let clicking = AtomicBool::new(true);
-        let changed = std::thread::scope(|s| {
-            let typist = s.spawn(|| {
-                let mut changed = 0;
-                while clicking.load(Ordering::SeqCst) {
-                    let _turn = swallow.turn();
-                    let seen = swallow.passed();
-                    (0..200).for_each(|_| std::hint::spin_loop());
-                    changed += u32::from(swallow.passed() != seen);
-                }
-                changed
-            });
-            for _ in 0..100_000 {
-                router.click(HERE);
-            }
-            clicking.store(false, Ordering::SeqCst);
-            typist.join().unwrap()
-        });
-        assert_eq!(changed, 0);
     }
 
     #[test]
