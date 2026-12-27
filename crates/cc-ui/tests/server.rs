@@ -87,7 +87,7 @@ fn log(store: &Store, source: Source, action: Action, original: &str, replacemen
         .log(&NewEvent {
             app_exe: "notepad.exe".into(),
             source,
-            rule: if source == Source::LlmComplete { "complete" } else { "spell" }.into(),
+            rule: if source == Source::LlmComplete { "word" } else { "spell" }.into(),
             severity: "S1".into(),
             confidence: 0.4,
             context_before: None,
@@ -114,7 +114,7 @@ fn page_and_api_over_a_real_socket() {
         enabled: true,
         auto_fix_level: "S1".into(),
         model: "gemma-3-1b-pt".into(),
-        min_confidence: 0.12,
+        word_confidence: 0.7,
         models: vec![ModelInfo {
             id: "gemma-3-1b-pt".into(),
             label: "Gemma 3 1B".into(),
@@ -167,7 +167,7 @@ fn page_and_api_over_a_real_socket() {
     assert_eq!(m["fixes_kept"], 1);
     assert_eq!(m["fixes_reverted"], 1);
     assert_eq!(m["completions_accepted"], 1);
-    assert_eq!(m["chars_saved"], 3 + 11);
+    assert_eq!(m["chars_saved"], 3 + 10);
 
     let r = request(port, "GET", "/api/series?days=7&tz=0", &auth, None);
     assert_eq!(r.status, 200);
@@ -177,7 +177,7 @@ fn page_and_api_over_a_real_socket() {
     let today = rows.last().unwrap();
     assert_eq!((today["shown"].as_u64(), today["accepted"].as_u64()), (Some(1), Some(1)));
     assert_eq!((today["fixes_kept"].as_u64(), today["fixes_reverted"].as_u64()), (Some(1), Some(1)));
-    assert_eq!(today["chars_saved"], 14);
+    assert_eq!(today["chars_saved"], 13);
     assert!(rows.iter().all(|r| r["date"].as_str().is_some_and(|d| d.len() == 10)));
 
     // A browser on another site, or a rebinding host name, gets nothing even with the token.
@@ -199,10 +199,10 @@ fn page_and_api_over_a_real_socket() {
     // Settings: GET reflects the state; POST queues commands and updates it optimistically.
     let s = request(port, "GET", "/api/settings", &auth, None).json();
     assert_eq!(s["model"], "gemma-3-1b-pt");
-    assert_eq!(s["min_confidence"], 0.12);
+    assert_eq!(s["word_confidence"], 0.7);
     let origin = format!("http://127.0.0.1:{port}");
     let same_origin = [("X-Token", token.as_str()), ("Origin", origin.as_str())];
-    let r = request(port, "POST", "/api/settings", &same_origin, Some(r#"{"auto_fix_level":"S2","min_confidence":0.2}"#));
+    let r = request(port, "POST", "/api/settings", &same_origin, Some(r#"{"auto_fix_level":"S2","word_confidence":0.2}"#));
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.json()["auto_fix_level"], "S2");
     assert_eq!(state.settings.lock().unwrap().auto_fix_level, "S2");
@@ -211,8 +211,8 @@ fn page_and_api_over_a_real_socket() {
         got.push(c);
     }
     assert!(got.contains(&UiCommand::SetAutoFixLevel("S2".into())), "{got:?}");
-    assert!(got.contains(&UiCommand::SetMinConfidence(0.2)), "{got:?}");
-    let r = request(port, "POST", "/api/settings", &same_origin, Some(r#"{"min_confidence":2}"#));
+    assert!(got.contains(&UiCommand::SetWordConfidence(0.2)), "{got:?}");
+    let r = request(port, "POST", "/api/settings", &same_origin, Some(r#"{"word_confidence":2}"#));
     assert_eq!(r.status, 400);
     assert!(rx.try_recv().is_err());
 

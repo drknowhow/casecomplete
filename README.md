@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <b>A typing assistant for Windows that fixes your typos as you go, finishes your sentences, and learns how you write.</b><br>
+  <b>A typing assistant for Windows that fixes your typos as you go, finishes your words, and learns how you write.</b><br>
   Everything runs on your own computer. No account, no cloud, no telemetry.
 </p>
 
@@ -37,7 +37,8 @@
 | | |
 |---|---|
 | **Fixes typos on the space bar** | `thhe` becomes `the`, `becuase` becomes `because`, the instant you finish the word. A brief blue underline shows what moved. Press `←` within 3 seconds to undo. |
-| **Finishes your sentences** | Pause for a moment and grey ghost text completes the sentence. `Tab` accepts it and offers the next one. `Ctrl+Tab` takes one word. `Esc` dismisses. |
+| **Finishes your words** | When the model is sure of the word you are typing, or of the next one, it stands there in grey. `Tab` takes it and the next one follows. `Esc` puts words away until you begin another. |
+| **Finishes a sentence when you ask** | `Ctrl+Alt+→` writes the rest of the sentence in grey. `Tab` takes all of it, `Ctrl+Tab` one word. |
 | **Learns how you write** | Retype a word you just closed and the pair becomes an autocorrect entry. Undo a fix twice and the word joins your dictionary. Rules you keep undoing stop auto-applying. |
 | **Works everywhere** | Mail, chat, browsers, editors. In terminals, Claude Code's prompt included, it fixes typos and shows no grey text. |
 | **Keeps your secrets** | Card numbers, SSNs, IBANs, account numbers and `password:` style secrets never reach the model. Banking and health sites are off by default. |
@@ -89,7 +90,7 @@ cargo build --release
 powershell -File installer\build.ps1     # builds installer\out\CaseComplete-<version>.msi
 ```
 
-`CC_CONSOLE=1` opens a console with the log; otherwise the log is `%LOCALAPPDATA%\CaseComplete\casecomplete.log`. Other knobs: `CC_MODEL`, `CC_MIN_CONFIDENCE`, `CC_AUTO_APPLY_UP_TO` (`off|S0|S1|S2`), `CC_FIX_INJECT` (`keys|slow|paste|fast`), `CC_INJECT` (how accepted text goes in: `keys|type|paste`). For test drivers, `CC_ACCEPT_INJECTED=1` takes other programs' key presses as typing and `CC_STATUS=<file>` appends what the app does as JSON lines, without text.
+`CC_CONSOLE=1` opens a console with the log; otherwise the log is `%LOCALAPPDATA%\CaseComplete\casecomplete.log`. Other knobs: `CC_MODEL`, `CC_WORD_CONFIDENCE`, `CC_AUTO_APPLY_UP_TO` (`off|S0|S1|S2`), `CC_FIX_INJECT` (`keys|slow|paste|fast`), `CC_INJECT` (how accepted text goes in: `keys|type|paste`). For test drivers, `CC_ACCEPT_INJECTED=1` takes other programs' key presses as typing and `CC_STATUS=<file>` appends what the app does as JSON lines, without text.
 
 ### Layout
 

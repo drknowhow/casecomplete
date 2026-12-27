@@ -26,7 +26,7 @@ fn main() -> anyhow::Result<()> {
     let (tx, rx) = crossbeam_channel::bounded::<Stamped>(1024);
     let swallow = Arc::new(SwallowState::default());
     if ghost {
-        swallow.arm_tab(1, 0, 0);
+        swallow.arm_tab(1, true, 0, 0);
     }
     if revert {
         swallow.offer_undo(now_ms() + RUN_FOR.as_millis() as u64);

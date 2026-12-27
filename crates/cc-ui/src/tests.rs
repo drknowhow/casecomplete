@@ -20,11 +20,15 @@ struct Env {
     ctx: Ctx,
     rx: Receiver<UiCommand>,
     store: Store,
+    /// Last, so that the event log in it is closed when it goes.
+    _folder: Folder,
 }
 
-impl Drop for Env {
+struct Folder(PathBuf);
+
+impl Drop for Folder {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        std::fs::remove_dir_all(&self.0).expect("the test's folder can be removed");
     }
 }
 
@@ -44,7 +48,7 @@ fn env() -> Env {
         enabled: true,
         auto_fix_level: "S1".into(),
         model: "gemma-3-1b-pt".into(),
-        min_confidence: 0.12,
+        word_confidence: 0.7,
         models: vec![
             ModelInfo {
                 id: "gemma-3-1b-pt".into(),
@@ -59,7 +63,7 @@ fn env() -> Env {
     };
     let (tx, rx) = unbounded();
     let ctx = Ctx { db, profile: dir.clone(), state, commands: tx, token: TOKEN.into(), port: PORT };
-    Env { dir, ctx, rx, store }
+    Env { _folder: Folder(dir.clone()), dir, ctx, rx, store }
 }
 
 impl Env {
@@ -92,7 +96,7 @@ impl Env {
             .log(&NewEvent {
                 app_exe: app.into(),
                 source,
-                rule: if source == Source::LlmComplete { "complete" } else { "spell" }.into(),
+                rule: if source == Source::LlmComplete { "word" } else { "spell" }.into(),
                 severity: "S1".into(),
                 confidence: conf,
                 context_before: None,
@@ -202,7 +206,7 @@ fn read_endpoints_summarise_the_event_log() {
     assert_eq!(m["completions_shown"], 2);
     assert_eq!(m["completions_accepted"], 1);
     assert_eq!((m["completions_ignored"].as_u64(), m["completions_typed"].as_u64()), (Some(1), Some(0)));
-    assert_eq!(m["chars_saved"], 3 + 11);
+    assert_eq!(m["chars_saved"], 3 + 10);
     assert_eq!(e.get("/api/metrics?since_ms=99999999999999")["events"], 0);
     assert_eq!(e.call("GET", "/api/metrics?since_ms=abc", None).0, 400);
 
@@ -214,7 +218,7 @@ fn read_endpoints_summarise_the_event_log() {
     assert_eq!(today["accepted"], 1);
     assert_eq!(today["fixes_kept"], 1);
     assert_eq!(today["fixes_reverted"], 1);
-    assert_eq!(today["chars_saved"], 14);
+    assert_eq!(today["chars_saved"], 13);
     assert_eq!(rows[0]["shown"], 0);
     assert!(today["date"].as_str().unwrap().len() == 10);
     assert_eq!(e.get("/api/series").as_array().unwrap().len(), 30);
@@ -274,26 +278,26 @@ fn settings_round_trip_and_commands() {
     let e = env();
     let s = e.get("/api/settings");
     assert_eq!(s["enabled"], true);
-    assert_eq!(s["min_confidence"], 0.12);
+    assert_eq!(s["word_confidence"], 0.7);
     assert_eq!(s["models"][1]["id"], "qwen2.5-0.5b");
     assert_eq!(s["version"], env!("CARGO_PKG_VERSION"));
 
     let (status, s) = e.call(
         "POST",
         "/api/settings",
-        Some(r#"{"auto_fix_level":"s2","model":"qwen2.5-0.5b","min_confidence":0.25,"autostart":true,"enabled":false}"#),
+        Some(r#"{"auto_fix_level":"s2","model":"qwen2.5-0.5b","word_confidence":0.25,"autostart":true,"enabled":false}"#),
     );
     assert_eq!(status, 200, "{s}");
     assert_eq!(s["auto_fix_level"], "S2");
     assert_eq!(s["model"], "qwen2.5-0.5b");
-    assert_eq!(s["min_confidence"], 0.25);
+    assert_eq!(s["word_confidence"], 0.25);
     assert_eq!((s["autostart"].as_bool(), s["enabled"].as_bool()), (Some(true), Some(false)));
     let mut cmds = e.commands();
     assert_eq!(cmds.len(), 5);
     for want in [
         UiCommand::SetAutoFixLevel("S2".into()),
         UiCommand::SetModel("qwen2.5-0.5b".into()),
-        UiCommand::SetMinConfidence(0.25),
+        UiCommand::SetWordConfidence(0.25),
         UiCommand::SetAutostart(true),
         UiCommand::SetEnabled(false),
     ] {
@@ -332,9 +336,9 @@ fn settings_validation_rejects_without_side_effects() {
         r#"{"auto_fix_level":3}"#,
         r#"{"model":"not-a-model"}"#,
         r#"{"model":""}"#,
-        r#"{"min_confidence":1.5}"#,
-        r#"{"min_confidence":-0.1}"#,
-        r#"{"min_confidence":"high"}"#,
+        r#"{"word_confidence":1.5}"#,
+        r#"{"word_confidence":-0.1}"#,
+        r#"{"word_confidence":"high"}"#,
         r#"{"enabled":"yes"}"#,
         r#"{"autostart":1}"#,
         r#"{"pause_minutes":-5}"#,
@@ -342,7 +346,7 @@ fn settings_validation_rejects_without_side_effects() {
         r#"{"pause_minutes":1.5}"#,
         r#"{"nonsense":true}"#,
         // One bad field poisons the whole request, including the valid one.
-        r#"{"enabled":false,"min_confidence":7}"#,
+        r#"{"enabled":false,"word_confidence":7}"#,
         r#"[1,2]"#,
         "not json",
     ] {
@@ -435,10 +439,10 @@ fn commands_fail_cleanly_when_the_app_is_gone() {
     drop(std::mem::replace(&mut e.rx, unbounded().1));
     let (status, v) = e.call("POST", "/api/quit", None);
     assert_eq!(status, 503, "{v}");
-    let before = e.settings().min_confidence;
-    let (status, _) = e.call("POST", "/api/settings", Some(r#"{"min_confidence":0.9}"#));
+    let before = e.settings().word_confidence;
+    let (status, _) = e.call("POST", "/api/settings", Some(r#"{"word_confidence":0.9}"#));
     assert_eq!(status, 503);
-    assert_eq!(e.settings().min_confidence, before, "state is not changed when the command was not sent");
+    assert_eq!(e.settings().word_confidence, before, "state is not changed when the command was not sent");
 }
 
 #[test]
@@ -519,21 +523,18 @@ fn context_is_null_until_the_app_publishes_one() {
         app_exe: "code.exe".into(),
         style_lines: vec!["I have been stuck on it.".into()],
         prompt_tail: "want us to also add a setting that keeps the".into(),
-        heal: String::new(),
-        need_space: true,
-        completion: " app running after a reboot.".into(),
+        typed: "ap".into(),
+        sentence: true,
+        completion: "p running after a reboot.".into(),
         confidence: 0.34,
-        tokens: 7,
         latency_ms: 131,
-        prompt_ms: 6.5,
         outcome: Some("ignored".into()),
         privacy_block: None,
     });
     let c = e.get("/api/context");
     assert_eq!(c["app_exe"], "code.exe");
     assert_eq!(c["confidence"], 0.34);
-    assert_eq!(c["prompt_ms"], 6.5);
-    assert_eq!(c["need_space"], true);
+    assert_eq!((c["typed"].as_str(), c["sentence"].as_bool()), (Some("ap"), Some(true)));
     assert_eq!(c["style_lines"][0], "I have been stuck on it.");
     assert_eq!(c["privacy_block"], Value::Null);
 }

@@ -304,15 +304,19 @@ pub fn compare(field: &str, shadow: &str) -> Tail {
     let chars: Vec<char> = shadow.chars().collect();
     for k in 1..=LAG.min(chars.len()) {
         let older: String = chars[..chars.len() - k].iter().collect();
-        // Too little left to tell a lagging field from a different one.
-        if comparable(&older).len() < TAIL / 2 {
-            break;
-        }
-        if same_tail(field, &older) {
+        // The end of a short text tells little: there all of it has to be the same.
+        let short = comparable(&older);
+        let behind = if short.len() < TAIL / 2 { !short.is_empty() && comparable(field) == short } else { same_tail(field, &older) };
+        if behind {
             return Tail::Behind;
         }
     }
     Tail::Different
+}
+
+/// [`compare`] does not look at them, since some fields keep them back.
+pub fn spaces_at_end(s: &str) -> usize {
+    s.chars().rev().take_while(|c| c.is_whitespace()).count()
 }
 
 fn comparable(s: &str) -> Vec<char> {
@@ -576,7 +580,10 @@ mod tests {
         assert_eq!(compare("the quick brown fox jumps over the lazydog", shadow), Tail::Different);
         assert_eq!(compare("something else entirely", shadow), Tail::Different);
         assert_eq!(compare("anything", ""), Tail::Same, "an empty shadow knows nothing");
-        assert_eq!(compare("ab", "abc"), Tail::Different, "too short to call it lag");
+        assert_eq!(compare("see you to", "see you tom"), Tail::Behind);
+        assert_eq!(compare("I see you to", "see you tom"), Tail::Different, "the end alone is too short");
+        assert_eq!(compare("see you", "see you tom"), Tail::Behind, "a space at the end does not count");
+        assert_eq!(compare("", "ab"), Tail::Different, "as after a chat message was sent");
     }
 
     #[test]

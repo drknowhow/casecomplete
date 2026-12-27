@@ -47,7 +47,8 @@ pub struct UiSettings {
     /// `"off"`, `"S0"`, `"S1"` or `"S2"`.
     pub auto_fix_level: String,
     pub model: String,
-    pub min_confidence: f32,
+    /// A word is offered from this confidence on; 1 is off.
+    pub word_confidence: f32,
     pub models: Vec<ModelInfo>,
     pub profile_dir: String,
     pub autostart: bool,
@@ -63,13 +64,13 @@ pub struct ContextSnapshot {
     pub app_exe: String,
     pub style_lines: Vec<String>,
     pub prompt_tail: String,
-    pub heal: String,
-    pub need_space: bool,
+    /// The letters typed so far of the word that the suggestion goes on with.
+    pub typed: String,
+    /// A sentence that the user asked for, not a word.
+    pub sentence: bool,
     pub completion: String,
     pub confidence: f32,
-    pub tokens: u32,
     pub latency_ms: u32,
-    pub prompt_ms: f32,
     pub outcome: Option<String>,
     pub privacy_block: Option<String>,
 }
@@ -83,7 +84,7 @@ pub enum UiCommand {
     PauseMinutes(u32),
     SetAutoFixLevel(String),
     SetModel(String),
-    SetMinConfidence(f32),
+    SetWordConfidence(f32),
     AddDictionaryWord(String),
     RemoveDictionaryWord(String),
     /// `(typo, fix)`

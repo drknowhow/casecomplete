@@ -23,6 +23,7 @@ fn main() {
         ("a_server_that_ends_is_started_again", server_ends),
         ("a_server_that_goes_silent_is_started_again_while_questions_are_withdrawn", server_goes_silent),
         ("a_question_to_a_silent_server_gets_an_error_in_time", question_deadline),
+        ("an_event_follows_every_answer", an_event_follows_every_answer),
         ("a_server_that_never_starts_is_tried_with_longer_pauses", never_starts),
         ("a_model_that_does_not_start_leaves_the_old_one_answering", change_fails),
         ("the_last_model_that_worked_comes_back_after_two_quick_changes", two_changes_fail),
@@ -137,6 +138,17 @@ impl Models {
     }
     /// An engine on these models; fetching one named `slow` takes a second.
     fn engine(&self) -> (Engine, Receiver<Status>) {
+        let (tx, rx) = channel();
+        let tx = Mutex::new(tx);
+        let engine = self.engine_with(move |event| {
+            if let Event::Status(status) = event {
+                let _ = tx.lock().unwrap().send(status);
+            }
+        });
+        (engine, rx)
+    }
+
+    fn engine_with(&self, on_event: impl Fn(Event) + Send + Sync + 'static) -> Engine {
         let dir = self.0.clone();
         let fetch: Fetch = Box::new(move |name, _| {
             let dir = dir.clone();
@@ -156,14 +168,7 @@ impl Models {
             stable: Duration::from_secs(60),
             tick: ms(20),
         };
-        let (tx, rx) = channel();
-        let tx = Mutex::new(tx);
-        let engine = Engine::spawn_with(fetch, limits, move |event| {
-            if let Event::Status(status) = event {
-                let _ = tx.lock().unwrap().send(status);
-            }
-        });
-        (engine.expect("engine"), rx)
+        Engine::spawn_with(fetch, limits, on_event).expect("engine")
     }
 }
 
@@ -266,6 +271,28 @@ fn question_deadline() {
     let t0 = Instant::now();
     assert!(ask(&engine).is_err());
     assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+}
+
+/// The caller waits for it, and does not look again and again.
+fn an_event_follows_every_answer() {
+    let models = Models::new("event").with("mute", "silent=1");
+    let (tx, events) = channel();
+    let tx = Mutex::new(tx);
+    let engine = models.engine_with(move |event| {
+        let _ = tx.lock().unwrap().send(event);
+    });
+    let answered = |right: bool| {
+        let answer = Answer::default();
+        engine.next_tokens("some text".into(), 1, answer.clone(), CancellationToken::new());
+        while !matches!(events.recv_timeout(Duration::from_secs(5)).expect("an event"), Event::Answered) {}
+        let is_right = answer.lock().unwrap().as_ref().expect("the answer is in first").is_ok();
+        assert_eq!(is_right, right);
+    };
+    answered(false);
+    engine.load("mute");
+    while !matches!(events.recv_timeout(Duration::from_secs(20)).expect("ready"), Event::Status(Status::Ready { .. })) {}
+    answered(true);
+    answered(false);
 }
 
 fn never_starts() {
