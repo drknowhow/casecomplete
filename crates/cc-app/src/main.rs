@@ -833,8 +833,19 @@ impl App {
     /// How the field's text relates to the shadow. `all`: the whole of it and not just its end,
     /// as far as the shadow is known to hold that.
     fn compare(&self, field: &str, all: bool) -> fixgate::Tail {
+        fixgate::compare(field, self.shadow.text(), all && self.knows_all())
+    }
+
+    /// Whether the shadow holds the whole text before the caret, and the field gives all of it.
+    fn knows_all(&self) -> bool {
+        self.all_of_it && self.shadow.text().chars().count() < CONTEXT_CHARS
+    }
+
+    /// Whether every key typed is in the field, to the letter (`fixgate::has_all`).
+    fn has_all(&self, field: &str) -> bool {
         let shadow = self.shadow.text();
-        fixgate::compare(field, shadow, all && self.all_of_it && shadow.chars().count() < CONTEXT_CHARS)
+        let from = shadow.char_indices().rev().nth(CONTEXT_CHARS - 1).map_or(0, |(at, _)| at);
+        fixgate::has_all(field, &shadow[from..], self.knows_all())
     }
 
     /// Compares the shadow with the field, once for each key. At the start of a word (`adopt`)
@@ -932,7 +943,7 @@ impl App {
             if !self.same_field() {
                 return Err("field");
             }
-            let is_read = field.is_some();
+            let all_in = field.as_ref().is_some_and(|field| self.has_all(field));
             let tail = match field {
                 Some(field) => self.compare(&field, true),
                 // It gave its text before, so what is in it now is not known.
@@ -940,7 +951,7 @@ impl App {
                 None => Same,
             };
             match tail {
-                Same => return if behind { Err("line") } else { Ok(is_read) },
+                Same => return if behind { Err("line") } else { Ok(all_in) },
                 SpacesDue if self.hides_spaces => return if behind { Err("line") } else { Ok(false) },
                 SpaceAdded | Different => return Err("text"),
                 SpacesDue | Behind if self.desk.now() >= until => return Err("text"),
@@ -1454,7 +1465,7 @@ impl App {
         }
         self.looked = None;
         self.offer.take(&text, self.shadow.text().chars().count(), self.desk.now());
-        self.trace.say("taken", &self.last_exe, text.chars().count(), "");
+        self.trace.say("taken", &self.last_exe, text.chars().count(), if put.is_some() { "whole" } else { "" });
         if !self.ghost.is_empty() {
             self.caret_looks = 0;
             self.redraw = true;

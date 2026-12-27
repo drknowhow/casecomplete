@@ -774,6 +774,20 @@ fn notepad_gets_a_word_without_keys_and_a_fix_with_them() {
 }
 
 #[test]
+fn a_word_goes_into_notepad_whole_in_a_short_and_a_long_text() {
+    for before in [String::new(), "we meet at the old town hall ".repeat(50)] {
+        let mut s = scene(vec![Field { text: before.clone(), ..new_notepad() }]);
+        s.sim.knows.set("the quick brown fox");
+        s.types("the ");
+        s.wait(400);
+        s.press(Plain(TAB));
+        s.wait(400);
+        assert!(s.sim.text(0).ends_with(" the quick") || s.sim.text(0) == "the quick");
+        assert_eq!(*s.sim.put_in.borrow(), ["quick"], "after {} characters", before.len());
+    }
+}
+
+#[test]
 fn what_did_not_go_into_notepad_is_not_taken_for_text() {
     for ends in [Put::NotIn, Put::Unsure] {
         let mut s = scene(vec![new_notepad()]);

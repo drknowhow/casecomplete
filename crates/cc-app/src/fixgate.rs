@@ -93,6 +93,20 @@ pub fn same_tail(field: &str, shadow: &str) -> bool {
     field.ends_with(&shadow[shadow.len().saturating_sub(TAIL)..])
 }
 
+/// Whether every key typed is in `field`: it ends with `shadow` to the letter, spaces included,
+/// and would not if the last few keys were still on their way. `aaa` could be such a text when
+/// `a` was typed after it, unless `all` of the text is in the shadow.
+pub fn has_all(field: &str, shadow: &str, all: bool) -> bool {
+    const LATE: usize = 8;
+    let plain = |s: &str| -> Vec<char> { s.replace("\r\n", "\n").replace('\r', "\n").chars().collect() };
+    let (field, shadow) = (plain(field), plain(shadow));
+    if all {
+        return field == shadow;
+    }
+    let len = shadow.len();
+    field.ends_with(&shadow) && len > LATE && (1..=LATE).all(|late| shadow[late..] != shadow[..len - late])
+}
+
 /// Whether `field` differs from the end of `shadow` only by words the app mended itself, as
 /// Notepad's autocorrect does. `fix` is where the last fix stands in the shadow, in
 /// characters: it must read the same in both, with the same word breaks around it. Every
@@ -383,6 +397,29 @@ mod tests {
     fn known(token: &str) -> bool {
         let token = token.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
         ["the", "does", "doesn't", "i", "a", "lot"].contains(&token.as_str())
+    }
+
+    #[test]
+    fn a_field_has_all_keys_only_to_the_letter() {
+        for (field, shadow, all, has) in [
+            ("the quick ", "the quick ", true, true),
+            ("the quick", "the quick ", true, false),
+            ("the quick ", "the quick  ", true, false),
+            ("The quick ", "the quick ", true, false),
+            ("a\rthe ", "a\nthe ", true, true),
+            ("a\r\nthe ", "a\nthe ", true, true),
+            // More of it stands before what was typed here.
+            ("see the quick ", "the quick ", false, true),
+            ("see the quick ", "the quick ", true, false),
+            ("see the quick", "the quick ", false, false),
+            ("quick ", "the quick ", false, false),
+            // One key more may be on its way, or three.
+            ("aaaaaaaaaaaa", "aaaaaaaaaa", false, false),
+            ("ha ha ha ha ha ", "ha ha ha ha ", false, false),
+            ("see so ", "so ", false, false),
+        ] {
+            assert_eq!(has_all(field, shadow, all), has, "{field:?} {shadow:?} {all}");
+        }
     }
 
     #[test]
