@@ -471,6 +471,8 @@ fn a_typo_is_fixed_and_backspace_takes_the_fix_back() {
         assert_eq!(s.sim.text(0), "so the ", "{app}");
         s.press(Plain(BACK));
         assert_eq!(s.sim.text(0), "so thhe ", "{app}");
+        s.wait(100);
+        assert!(!s.app.swallow.capturing(), "{app}: the keys are free again at once");
         s.press(Plain(BACK));
         assert_eq!(s.sim.text(0), "so thhe", "{app}: the second one is a Backspace");
     }
