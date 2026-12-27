@@ -124,6 +124,8 @@ pub struct SwallowState {
     gate: AtomicU64,
     /// Held by the thread that types, see [`Turn`].
     hands: Mutex<()>,
+    /// A key or click of the user waits for its turn.
+    waiting: AtomicBool,
     /// The captured characters up to this number are typed again. Raised only during a turn.
     typed: AtomicU64,
     /// Milliseconds since process start; a capture that is still on then is stuck.
@@ -200,6 +202,11 @@ impl SwallowState {
     /// Waits until the hook thread does not type. Not to be called on that thread: it would
     /// keep the keys from arriving that the other one waits for.
     pub fn turn(&self) -> Turn<'_> {
+        // What the user does goes first: the hook only looks now and then whether it may, and
+        // would never find a gap in a long text.
+        while self.waiting.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
         Turn { _hands: self.hands.lock().unwrap_or_else(|e| e.into_inner()) }
     }
     fn try_turn(&self) -> Option<Turn<'_>> {
@@ -713,13 +720,17 @@ impl Router {
     /// answer the hook; `let_go_on` does that. None when it takes too long.
     fn wait_for_turn(&self) -> Option<Turn<'_>> {
         let until = Instant::now() + std::time::Duration::from_millis(TURN_WAIT_MS);
-        loop {
+        // This can be called again from `let_go_on`, for a key of another program.
+        let before = self.swallow.waiting.swap(true, Ordering::SeqCst);
+        let turn = loop {
             let turn = self.swallow.try_turn();
             if turn.is_some() || Instant::now() >= until {
-                return turn;
+                break turn;
             }
             (self.let_go_on)();
-        }
+        };
+        self.swallow.waiting.store(before, Ordering::SeqCst);
+        turn
     }
 
     /// Types the held keys again when the orchestrator holds them and is stuck. Returns how
@@ -1999,6 +2010,35 @@ mod tests {
         assert!(by_hook > 0, "the hook thread never got to type");
     }
 
+    /// A long text goes in as many pieces, each in a turn of its own.
+    #[test]
+    fn a_click_goes_in_before_the_next_piece() {
+        // As slow to look again as the real one.
+        let look = || std::thread::sleep(std::time::Duration::from_micros(200));
+        let swallow = Arc::new(SwallowState::default());
+        let router = Router::new(crossbeam_channel::unbounded().0, swallow.clone(), |_, _| {}, look);
+        assert!(swallow.begin_capture(0));
+        let sent = AtomicU64::new(0);
+        let most = std::thread::scope(|s| {
+            let typist = s.spawn(|| {
+                for _ in 0..60 {
+                    let _turn = swallow.turn();
+                    sent.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+            let mut most = 0;
+            while !typist.is_finished() {
+                let before = sent.load(Ordering::SeqCst);
+                router.click(HERE);
+                most = most.max(sent.load(Ordering::SeqCst) - before);
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+            most
+        });
+        assert!(most <= 2, "{most} pieces went in before a click");
+    }
+
     #[test]
     fn a_tab_waits_for_the_last_held_key_that_is_just_going_in() {
         let r = rig();
@@ -2307,18 +2347,21 @@ mod tests {
         fields.pump(100);
         assert_eq!((fields.text(0), fields.text(1)), ("xaab".into(), "b".into()), "a went where it was typed");
         // The same while another thread types, as the main loop of the app does. The click waits
-        // for what is just going in, and the keys after that stay out. In every other round
-        // that is one edit, and the click comes right after it has begun.
-        const DIGITS: &str = "0123456789";
+        // for what is just going in, and what comes after that stays out: the next key, or the
+        // next piece of a long text.
+        const TEXTS: [(&str, u64); 3] = [
+            ("0123456789", 0),
+            ("0123456789", 2),
+            ("one two three four five six seven eight nine ten eleven", 0),
+        ];
         let window = fields.window.0 as isize;
         let (mut stopped, mut waited, mut slowest) = (0, 0, std::time::Duration::ZERO);
-        for round in 0..20u64 {
+        for round in 0..21u64 {
+            let (text, gap) = TEXTS[round as usize % 3];
             fields.clear();
             hold();
             fields.key(a);
             fields.pump(20);
-            let one_edit = round % 2 == 0;
-            let gap = std::time::Duration::from_millis(if one_edit { 0 } else { 2 });
             let (begun, begins) = mpsc::channel();
             let sender = std::thread::spawn({
                 let (swallow, seen) = (swallow.clone(), swallow.passed());
@@ -2328,22 +2371,22 @@ mod tests {
                         let _ = begun.send(());
                         (swallow.passed() == seen && front_window() == window).then_some(turn)
                     };
-                    cc_inject::type_text_keys(DIGITS, gap, go_on).unwrap()
+                    cc_inject::type_text_keys(text, std::time::Duration::from_millis(gap), go_on).unwrap()
                 }
             });
             begins.recv().unwrap();
-            if !one_edit {
-                std::thread::sleep(std::time::Duration::from_millis(round));
-            }
+            std::thread::sleep(std::time::Duration::from_millis(round * gap.min(1)));
             let before = WAITS.load(Ordering::SeqCst);
             slowest = slowest.max(fields.click(1));
             waited += u32::from(WAITS.load(Ordering::SeqCst) > before);
-            stopped += u32::from(!sender.join().unwrap());
+            let whole = sender.join().unwrap();
+            stopped += u32::from(!whole);
             fields.key(b);
             fields.pump(60);
             let first = fields.text(0);
-            let digits = first.strip_suffix('a').unwrap_or_else(|| panic!("round {round}: {first:?}"));
-            assert!(DIGITS.starts_with(digits) && (!one_edit || digits == DIGITS), "round {round}: {first:?}");
+            let typed = first.strip_suffix('a').unwrap_or_else(|| panic!("round {round}: {first:?}"));
+            assert!(text.starts_with(typed) && whole == (typed == text), "round {round}: {first:?}");
+            assert!(gap > 0 || whole || typed.ends_with(' '), "round {round}: cut inside a word: {first:?}");
             assert_eq!(fields.text(1), "b", "round {round}");
         }
         println!("{waited} clicks waited for a key, {stopped} stopped the typing, the slowest arrived after {slowest:?}");
@@ -2378,6 +2421,60 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(600));
         drop(handle);
         println!("40 keys in {took:?}");
+    }
+
+    /// How long a key waits for an edit that is just going in. Nothing is typed: the edit is
+    /// `records` events of a key that means nothing, and so is the key. Only while nobody uses
+    /// the PC.
+    #[test]
+    #[ignore]
+    fn a_key_waits_no_longer_than_the_edit_takes() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        let idle = || unsafe { GetTickCount() }.wrapping_sub(last_input());
+        assert!(idle() > 3000, "the PC is in use");
+        std::env::set_var("CC_ACCEPT_INJECTED", "1");
+        let unused = |tag, flags| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0xE8), dwFlags: flags, dwExtraInfo: tag, ..Default::default() } },
+        };
+        let send = |records: &[INPUT]| {
+            let begun = Instant::now();
+            assert_eq!(unsafe { SendInput(records, std::mem::size_of::<INPUT>() as i32) } as usize, records.len());
+            begun.elapsed()
+        };
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let swallow = Arc::new(SwallowState::default());
+        let _handle = start(tx, swallow.clone(), |_, _| {}).unwrap();
+        for records in [2, 20, 60] {
+            let edit: Vec<INPUT> = (0..records / 2).flat_map(|_| [unused(OWN_EXTRA_INFO, KEYBD_EVENT_FLAGS(0)), unused(OWN_EXTRA_INFO, KEYEVENTF_KEYUP)]).collect();
+            let alone = (0..5).map(|_| send(&edit)).max().unwrap();
+            let (mut met, mut edits, mut keys) = (0, vec![], vec![]);
+            for _ in 0..15 {
+                assert!(swallow.begin_capture(swallow.passed()));
+                let before = WAITS.load(Ordering::SeqCst);
+                let (began, begins) = mpsc::channel();
+                let took = std::thread::scope(|s| {
+                    let edit = s.spawn(|| {
+                        let _turn = swallow.turn();
+                        began.send(()).unwrap();
+                        send(&edit)
+                    });
+                    begins.recv().unwrap();
+                    let key = send(&[unused(0, KEYBD_EVENT_FLAGS(0)), unused(0, KEYEVENTF_KEYUP)]);
+                    (edit.join().unwrap(), key)
+                });
+                swallow.give_up_capture();
+                if WAITS.load(Ordering::SeqCst) > before {
+                    met += 1;
+                    edits.push(took.0);
+                    keys.push(took.1);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            edits.sort();
+            keys.sort();
+            println!("{records} events: alone at most {alone:?}; {met} of 15 met; edits {edits:?}; keys {keys:?}");
+        }
     }
 
     #[test]

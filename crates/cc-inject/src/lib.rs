@@ -49,7 +49,8 @@ pub fn press(vk: u16, ctrl: bool, shift: bool, alt: bool) -> anyhow::Result<()> 
 /// `type_text` with `gap` between keys, for apps that reorder bursts. `gap` and `go_on` are
 /// those of [`type_text_keys`].
 pub fn type_text_slow<G>(text: &str, gap: std::time::Duration, go_on: impl Fn() -> Option<G>) -> anyhow::Result<bool> {
-    send_while(unicode_inputs(text).chunks(2).map(<[INPUT]>::to_vec).collect(), gap, go_on)
+    let burst = if gap.is_zero() { 2 * PIECE } else { 2 };
+    send_while(unicode_inputs(text).chunks(burst).map(<[INPUT]>::to_vec).collect(), gap, go_on)
 }
 
 /// `backspace` one key at a time with `gap` between keys, for as long as `go_on` says so
@@ -66,12 +67,40 @@ pub fn backspace_slow<G>(n: usize, gap: std::time::Duration, go_on: impl Fn() ->
 
 /// Types `text` as real key presses (virtual key + scan code under the foreground window's
 /// keyboard layout), falling back to a unicode packet for characters the layout cannot
-/// produce. Indistinguishable from physical typing for the target app. `gap` of zero sends
-/// everything in one burst. Goes on only while `go_on` returns something: asked once before a
-/// burst, else before each character. What it returns is kept until that burst or character
-/// is in. False when it was stopped.
+/// produce. Indistinguishable from physical typing for the target app. A `gap` of zero sends
+/// it in bursts, one for each of its [`pieces`]. Goes on only while `go_on` returns something:
+/// asked before each burst, else before each character. What it returns is kept until that
+/// burst or character is in. False when it was stopped.
 pub fn type_text_keys<G>(text: &str, gap: std::time::Duration, go_on: impl Fn() -> Option<G>) -> anyhow::Result<bool> {
-    send_while(text_inputs(text), gap, go_on)
+    let keys = text_inputs(text);
+    send_while(if gap.is_zero() { bursts(text, keys) } else { keys }, gap, go_on)
+}
+
+/// About how many characters go in as one piece. Every program with a keyboard hook is asked
+/// about each event, one after the other, so a character takes 2 ms and more; a click of the
+/// user waits for the piece that is just going in, and Windows does not let it wait for long.
+const PIECE: usize = 16;
+
+/// Cuts `text` after spaces into pieces of at most `PIECE` characters, longer words apart.
+pub fn pieces(text: &str) -> Vec<&str> {
+    let (mut pieces, mut from, mut to) = (Vec::new(), 0, 0);
+    for word in text.split_inclusive(' ') {
+        if to > from && text[from..to + word.len()].chars().count() > PIECE {
+            pieces.push(&text[from..to]);
+            from = to;
+        }
+        to += word.len();
+    }
+    if to > from {
+        pieces.push(&text[from..]);
+    }
+    pieces
+}
+
+/// The records of the characters of `text`, put together for each of its pieces.
+fn bursts(text: &str, keys: Vec<Vec<INPUT>>) -> Vec<Vec<INPUT>> {
+    let mut keys = keys.into_iter();
+    pieces(text).into_iter().map(|piece| keys.by_ref().take(piece.chars().count()).flatten().collect()).collect()
 }
 
 /// Deletes `n` characters before the caret and types `text`, as real key presses in one piece:
@@ -80,16 +109,13 @@ pub fn type_text_keys<G>(text: &str, gap: std::time::Duration, go_on: impl Fn() 
 pub fn retype<G>(n: usize, text: &str, go_on: impl Fn() -> Option<G>) -> anyhow::Result<bool> {
     let mut keys = vec![backspace_inputs(n)];
     keys.extend(text_inputs(text));
-    send_while(keys, std::time::Duration::ZERO, go_on)
+    send_while(vec![keys.concat()], std::time::Duration::ZERO, go_on)
 }
 
-/// Sends `keys` one after the other with `gap` between them, or all in one piece when it is
-/// zero. The records are ready by then, so nothing slow comes between `go_on` and its key.
-fn send_while<G>(mut keys: Vec<Vec<INPUT>>, gap: std::time::Duration, go_on: impl Fn() -> Option<G>) -> Result<bool> {
-    if gap.is_zero() {
-        keys = vec![keys.concat()];
-    }
-    for records in keys {
+/// Sends `bursts` one after the other with `gap` between them. The records are ready by then,
+/// so nothing slow comes between `go_on` and its burst.
+fn send_while<G>(bursts: Vec<Vec<INPUT>>, gap: std::time::Duration, go_on: impl Fn() -> Option<G>) -> Result<bool> {
+    for records in bursts {
         let Some(turn) = go_on() else { return Ok(false) };
         send_as_text(records)?;
         drop(turn);
@@ -561,6 +587,19 @@ mod tests {
     }
 
     #[test]
+    fn a_long_text_is_cut_after_words() {
+        for (text, cut) in [
+            ("", &[][..]),
+            ("brown fox jumps", &["brown fox jumps"]),
+            ("brown fox jumps over the lazy dog", &["brown fox jumps ", "over the lazy ", "dog"]),
+            ("überraschungsvolle Wörter  hier", &["überraschungsvolle ", "Wörter  hier"]),
+            (" incomprehensibilities", &[" ", "incomprehensibilities"]),
+        ] {
+            assert_eq!(pieces(text), cut);
+        }
+    }
+
+    #[test]
     fn typing_stops_when_told_to() {
         for gap in [0, 1].map(std::time::Duration::from_millis) {
             assert!(!type_text_keys("text", gap, || None::<()>).unwrap());
@@ -613,18 +652,27 @@ mod tests {
     }
 
     #[test]
-    fn the_caller_is_asked_before_every_key_or_once_before_a_burst() {
+    fn a_burst_holds_the_keys_of_its_piece() {
+        // One record for each character, but none for the third.
+        let text = "brown fox jumps over the lazy dog";
+        let key = |i: usize, c: char| if i == 2 { vec![] } else { vec![unicode_event(c as u16, false)] };
+        let bursts = bursts(text, text.chars().enumerate().map(|(i, c)| key(i, c)).collect());
+        let typed = |burst: &Vec<INPUT>| burst.iter().map(|r| char::from(fields(r).1 as u8)).collect::<String>();
+        assert_eq!(bursts.iter().map(typed).collect::<Vec<_>>(), ["brwn fox jumps ", "over the lazy ", "dog"]);
+    }
+
+    #[test]
+    fn the_caller_is_asked_before_every_burst() {
         // Without records nothing reaches the desktop the test runs on.
         let asked = std::cell::Cell::new(0);
         let twice = || {
             asked.set(asked.get() + 1);
             (asked.get() <= 2).then_some(())
         };
-        let keys = || vec![Vec::new(); 5];
-        assert!(!send_while(keys(), std::time::Duration::from_millis(1), twice).unwrap());
-        assert_eq!(asked.replace(0), 3, "stopped before the third key");
-        assert!(send_while(keys(), std::time::Duration::ZERO, twice).unwrap());
-        assert_eq!(asked.get(), 1);
+        for gap in [0, 1] {
+            assert!(!send_while(vec![Vec::new(); 5], std::time::Duration::from_millis(gap), twice).unwrap());
+            assert_eq!(asked.replace(0), 3, "stopped before the third one");
+        }
     }
 
     #[test]

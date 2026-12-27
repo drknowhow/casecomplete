@@ -274,16 +274,14 @@ impl Desk for Sim {
     }
     fn type_text<'t>(&self, text: &str, _how: How, gap: Duration, go_on: GoOn<'_, 't>) -> Result<bool> {
         let key = |c| self.reach_app(if c == '\n' { Plain(ENTER) } else { Char(c) });
-        if gap.is_zero() {
+        let pieces = if gap.is_zero() { cc_inject::pieces(text) } else { text.split_inclusive(|_| true).collect() };
+        for piece in pieces {
             let Some(turn) = go_on() else { return Ok(false) };
-            self.send(turn, || text.chars().for_each(key));
-            return Ok(true);
-        }
-        for c in text.chars() {
-            let Some(turn) = go_on() else { return Ok(false) };
-            self.send(turn, || key(c));
-            self.pass(gap);
-            self.happens(When::Typed);
+            self.send(turn, || piece.chars().for_each(key));
+            if !gap.is_zero() {
+                self.pass(gap);
+                self.happens(When::Typed);
+            }
         }
         Ok(true)
     }
@@ -919,6 +917,21 @@ fn keys_typed_right_after_tab_come_after_the_suggestion() {
 }
 
 #[test]
+fn a_click_right_after_tab_does_not_get_the_rest_of_the_suggestion() {
+    let mut s = scene(vec![field(1, 1, "code.exe"), field(1, 2, "code.exe")]);
+    s.types("the quick ");
+    s.suggests("brown fox jumps over the lazy dog");
+    s.meanwhile(When::Send, |sim| {
+        sim.press(Char('x'));
+        sim.click(1);
+    });
+    s.press(Plain(TAB));
+    s.types("y");
+    s.wait(500);
+    assert_eq!((s.sim.text(0).as_str(), s.sim.text(1).as_str()), ("the quick brown fox jumps x", "y"));
+}
+
+#[test]
 fn a_word_taken_counts_as_that_word() {
     let mut s = scene(vec![editor()]);
     s.types("the quick ");
@@ -1179,14 +1192,15 @@ fn no_key_is_lost_doubled_or_misplaced_10() {
 }
 
 /// What the field may hold after what the user did since it held `text`, while `PHRASE` was
-/// suggested. The app may decline a Tab it swallowed; then the suggestion is over. Where it
-/// types key by key (`slowly`), a click or a shortcut may stop it half way.
-const PHRASE: &str = "brown fox jumps";
+/// suggested. The app may decline a Tab it swallowed; then the suggestion is over. A click or a
+/// shortcut may stop it half way: after a piece, or after any key where it types key by key
+/// (`slowly`).
+const PHRASE: &str = "brown fox jumps over the lazy dog";
 fn outcomes(text: String, log: &[(Option<Key>, Option<String>)], slowly: bool) -> Vec<String> {
     // The text, and how much of the suggestion stands in it as long as that is on offer.
     let mut all = vec![(text, Some(0))];
     for (i, (key, ghost)) in log.iter().enumerate() {
-        let stopped = slowly && log[i + 1..].iter().any(|(key, _)| !matches!(key, Some(Char(_))));
+        let stopped = log[i + 1..].iter().any(|(key, _)| !matches!(key, Some(Char(_))));
         let mut taken = Vec::new();
         for (text, used) in &mut all {
             let rest = used.map_or("", |used| &PHRASE[used..]);
@@ -1199,7 +1213,12 @@ fn outcomes(text: String, log: &[(Option<Key>, Option<String>)], slowly: bool) -
                     let end = if *key == Some(Plain(TAB)) { rest.len() } else { ghost::next_word(rest) };
                     taken.push((format!("{text}{}", &rest[..end]), used.map(|used| used + end)));
                     if stopped {
-                        taken.extend((1..end).map(|part| (format!("{text}{}", &rest[..part]), None)));
+                        let pieces = cc_inject::pieces(&rest[..end]).into_iter().scan(0, |to, piece| {
+                            *to += piece.len();
+                            Some(*to)
+                        });
+                        let parts: Vec<usize> = if slowly { (1..end).collect() } else { pieces.collect() };
+                        taken.extend(parts.into_iter().map(|part| (format!("{text}{}", &rest[..part]), None)));
                     }
                     *used = None;
                 }
