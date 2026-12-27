@@ -2866,7 +2866,9 @@ mod tests {
             unsafe {
                 let style = WS_OVERLAPPED | WS_CAPTION | WS_VISIBLE;
                 let window = CreateWindowExW(WS_EX_TOPMOST, w!("STATIC"), w!("CaseComplete test"), style, 300, 300, 420, 160, None, None, None, None).unwrap();
-                let edit = |y| CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!(""), WS_CHILD | WS_VISIBLE, 10, y, 380, 30, window, None, None, None).unwrap();
+                // Without scrolling a field takes no more than it can show.
+                let child = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+                let edit = |y| CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!(""), child, 10, y, 380, 30, window, None, None, None).unwrap();
                 let fields = Fields { window, edits: [edit(10), edit(60)], clicks: Cell::new(0) };
                 let _ = SetForegroundWindow(window);
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(fields.edits[0]);
