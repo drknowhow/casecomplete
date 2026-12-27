@@ -203,7 +203,8 @@ mod tests {
 
     const GAP: Gap = Gap::until_in(ms(12), ms(100));
 
-    /// A field on a desktop with two of them, which writes down what happens.
+    /// A field on a desktop with two of them, which writes down what happens: f, the field is
+    /// looked for, ?, it is asked for its caret, g, the caller is asked, and k, a key goes in.
     #[derive(Default)]
     struct Desk {
         events: RefCell<String>,
@@ -247,7 +248,10 @@ mod tests {
             let sent = paced(
                 n,
                 gap,
-                || Some(Fake(self.clone(), self.focus.get())),
+                || {
+                    self.events.borrow_mut().push('f');
+                    Some(Fake(self.clone(), self.focus.get()))
+                },
                 || {
                     self.events.borrow_mut().push('g');
                     at(asked.replace(asked.get() + 1)).then_some(())
@@ -269,10 +273,10 @@ mod tests {
     fn the_next_key_waits_for_the_last_one() {
         // Where the caret is after one key serves for the next.
         let (sent, events, _) = Desk::new(Some(2)).types(3, GAP, |_| true);
-        assert_eq!((sent, events.as_str()), (Some(3), "?gk???gk???gk???"));
+        assert_eq!((sent, events.as_str()), (Some(3), "f?gk???gk???gk???"));
         // Stopped before the third.
         let (sent, events, _) = Desk::new(Some(0)).types(3, GAP, |n| n < 2);
-        assert_eq!((sent, events.as_str()), (Some(2), "?gk?gk?g"));
+        assert_eq!((sent, events.as_str()), (Some(2), "f?gk?gk?g"));
         // One that could not be sent is not waited for.
         let (sent, events, _) = Desk::new(Some(0)).types(9, GAP, |_| true);
         assert!(sent.is_none() && events.ends_with("?gk"), "{events}");
@@ -289,8 +293,9 @@ mod tests {
     #[test]
     fn a_field_that_does_not_tell_holds_nothing_up_for_long() {
         // Keys that never arrive: two are waited for, twice at most.
-        let (sent, _, time) = Desk::new(None).types(7, GAP, |_| true);
+        let (sent, events, time) = Desk::new(None).types(7, GAP, |_| true);
         assert!(sent == Some(7) && (ms(200)..ms(900)).contains(&time), "{time:?}");
+        assert!(events.ends_with("?gkgkgkgkgk"), "{events}");
         // One that never answers.
         let desk = Desk::new(Some(0));
         desk.silent.set(true);
@@ -316,16 +321,17 @@ mod tests {
             }
             true
         };
-        assert_eq!(desk.types(2, GAP, after).1, "?gk?g|k?");
+        assert_eq!(desk.types(2, GAP, after).1, "f?gk?g|k?");
         desk.focus.set(1);
-        assert_eq!(desk.types(2, GAP, |_| true).1, "?gk?gk?");
-        // It moves on between two keys.
+        assert_eq!(desk.types(2, GAP, |_| true).1, "f?gk?gk?");
+        // It moves on right before the second key.
+        desk.focus.set(0);
         let on = |n: usize| {
             desk.focus.set(usize::from(n > 0));
             true
         };
-        let (sent, _, time) = desk.types(4, GAP, on);
-        assert!(sent == Some(4) && time < ms(300), "{time:?}");
+        let (sent, events, _) = desk.types(4, GAP, on);
+        assert!(sent == Some(4) && events.starts_with("f?gk?gk?") && events.ends_with("?f?gk?gk?"), "{events}");
     }
 
     #[test]
