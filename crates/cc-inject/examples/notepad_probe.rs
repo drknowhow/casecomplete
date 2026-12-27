@@ -151,7 +151,7 @@ fn main() -> anyhow::Result<()> {
     };
     let mut sums = [(0, Duration::ZERO, 0); 4];
     let mut puts: Vec<Duration> = Vec::new();
-    let mut fixes = 0;
+    let (mut fixes, mut fixed) = (0, 0);
     let done = (|| -> anyhow::Result<()> {
         for round in 0..ROUNDS {
             for (n, (way, how)) in ways.iter().enumerate() {
@@ -208,6 +208,7 @@ fn main() -> anyhow::Result<()> {
                     let want = format!("{}{typed}", TEXT.strip_suffix(delete).unwrap());
                     let bad = wrong(&want, &ours.borrow());
                     fixes += bad;
+                    fixed += 1;
                     if bad > 0 {
                         println!("{way}, after a fix: {:?}", ours.borrow());
                     }
@@ -222,7 +223,7 @@ fn main() -> anyhow::Result<()> {
     puts.sort();
     if let Some(slowest) = puts.last() {
         println!("{} words without keys: half within {:.1?}, the slowest {slowest:.1?}", puts.len(), puts[puts.len() / 2]);
-        println!("a fix with keys after them: {fixes} letters wrong");
+        println!("{fixed} fixes with keys after them: {fixes} letters wrong");
     }
     if done.is_ok() {
         clear()?;
