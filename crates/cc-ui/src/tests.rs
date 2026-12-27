@@ -201,6 +201,7 @@ fn read_endpoints_summarise_the_event_log() {
     assert_eq!(m["fixes_reverted"], 1);
     assert_eq!(m["completions_shown"], 2);
     assert_eq!(m["completions_accepted"], 1);
+    assert_eq!((m["completions_ignored"].as_u64(), m["completions_typed"].as_u64()), (Some(1), Some(0)));
     assert_eq!(m["chars_saved"], 3 + 11);
     assert_eq!(e.get("/api/metrics?since_ms=99999999999999")["events"], 0);
     assert_eq!(e.call("GET", "/api/metrics?since_ms=abc", None).0, 400);
