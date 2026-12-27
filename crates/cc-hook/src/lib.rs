@@ -765,6 +765,8 @@ pub struct Router {
     held: RefCell<VecDeque<Held>>,
     /// The key that went down last, 0 when it is up again, and how many went down.
     last_down: Cell<(u32, u32)>,
+    /// How often in a row the keyboard hook could not be put back.
+    failures: Cell<u32>,
 }
 
 impl Router {
@@ -790,6 +792,7 @@ impl Router {
             undo_down: Cell::new(false),
             held: RefCell::default(),
             last_down: Cell::default(),
+            failures: Cell::default(),
         }
     }
 
@@ -1042,11 +1045,16 @@ impl Router {
         self.last_down.set((0, self.last_down.get().1));
     }
 
-    /// The hooks were put back.
-    fn start_over(&self, now: u64) {
+    /// The hooks were put back, or were to be: `keyboard` tells whether that one is there. If
+    /// not, the next look tries again, but after a second only as often as `Watch` says.
+    fn start_over(&self, now: u64, keyboard: bool) {
         self.lost_track(now);
         self.unseen(None);
-        self.swallow.unheard.store(false, Ordering::SeqCst);
+        self.failures.set(if keyboard { 0 } else { self.failures.get() + 1 });
+        if keyboard || self.failures.get() * LOOK_EVERY_MS >= 1000 {
+            self.failures.set(0);
+            self.swallow.unheard.store(false, Ordering::SeqCst);
+        }
     }
 
     /// Whether the key steers the pointer if pointer keys are in use. While it is not known whether
@@ -1183,15 +1191,14 @@ impl Hooks {
     /// between, so no key is missed or seen twice. An old one stays when there is no new one.
     fn put_back(&mut self) {
         log::info!("cc-hook: input went by without a call; installing the hooks again");
-        match Hook::keyboard() {
-            Ok(new) => self.keyboard = new,
-            Err(e) => log::warn!("cc-hook: the keyboard hook could not be installed again: {e}"),
-        }
+        let keyboard = Hook::keyboard()
+            .map(|new| self.keyboard = new)
+            .inspect_err(|e| log::warn!("cc-hook: the keyboard hook could not be installed again: {e}"));
         match Hook::mouse() {
             Ok(new) => self.mouse = Some(new),
             Err(e) => log::warn!("cc-hook: the mouse hook could not be installed again: {e}"),
         }
-        with_router(|router| router.start_over(now_ms()));
+        with_router(|router| router.start_over(now_ms(), keyboard.is_ok()));
     }
 }
 
@@ -2642,7 +2649,7 @@ mod tests {
         let sent = PIECES.iter().map_while(|piece| go_on().map(|turn| turn.sends(&mut records(piece))));
         assert_eq!(sent.count(), 1);
         assert_eq!(r.events(), []);
-        r.router.start_over(0);
+        r.router.start_over(0, true);
         assert_eq!(r.events(), [(2, E::Unseen)]);
     }
 
@@ -2661,16 +2668,27 @@ mod tests {
             let app = std::thread::spawn(move || swallow.claim(&swallow.turn(), 1));
             std::thread::sleep(Duration::from_millis(20));
             assert!(!app.is_finished(), "it types nothing yet");
+            r.router.start_over(0, false);
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!app.is_finished(), "nor when the keyboard hook could not be put back");
             if click {
                 r.router.click(HERE);
                 assert_eq!(r.typed(), "x", "where it was typed");
             }
-            r.router.start_over(0);
+            r.router.start_over(0, true);
             let back = Instant::now();
             assert_eq!(app.join().unwrap(), !click, "once");
             assert!(back.elapsed().as_millis() < 100, "and at once");
         }
-        // Not forever, should they never come back.
+        // They are not put back four times a second for all time.
+        let r = rig();
+        r.swallow.unheard.store(true, Ordering::SeqCst);
+        let tries = (0..10).take_while(|_| {
+            r.router.start_over(0, false);
+            r.swallow.unheard.load(Ordering::SeqCst)
+        });
+        assert_eq!(tries.count(), 3);
+        // Nor does the app wait forever.
         let swallow = SwallowState::default();
         swallow.unheard.store(true, Ordering::SeqCst);
         let begun = Instant::now();
