@@ -27,9 +27,10 @@ pub enum Gone {
 pub struct Offer {
     /// All of it as far as the model has written it. Places in it are counted in characters.
     pub text: String,
+    /// It is a sentence that the user asked for, and not just a word.
+    pub sentence: bool,
     pub confidence: f32,
-    /// The key before the question to the model.
-    pub asked: Option<Instant>,
+    asked: Option<Instant>,
     /// From that key to the first time it was on the screen. None while it never was.
     seen_after: Option<Duration>,
     /// Its pictures that were on the screen: the number, and how far into the text it went.
@@ -49,6 +50,7 @@ pub struct Ended {
     pub outcome: Outcome,
     /// The text the user took; all that they saw of the suggestion when they took none.
     pub text: String,
+    pub sentence: bool,
     pub confidence: f32,
     pub latency_ms: u32,
     /// When text was last taken, and where all of it stands in the shadow, in characters.
@@ -56,6 +58,11 @@ pub struct Ended {
 }
 
 impl Offer {
+    /// `asked`: when the key was pressed that it follows.
+    pub fn new(text: &str, sentence: bool, confidence: f32, asked: Instant) -> Offer {
+        Offer { text: text.into(), sentence, confidence, asked: Some(asked), ..Offer::default() }
+    }
+
     /// Picture `number`, which goes up to character `end`, was on the screen from `at` on.
     pub fn seen(&mut self, number: u64, end: usize, at: Instant) {
         self.pictures.push((number, end));
@@ -68,6 +75,11 @@ impl Offer {
     pub fn in_view(&self, number: u64) -> usize {
         let end = self.pictures.iter().find(|(n, _)| *n == number).map_or(0, |(_, end)| *end);
         end.saturating_sub(self.used)
+    }
+
+    /// From the key to the first time it was on the screen. None while it never was.
+    pub fn seen_after(&self) -> Option<Duration> {
+        self.seen_after
     }
 
     /// The user typed its next character.
@@ -110,7 +122,7 @@ impl Offer {
         };
         let text = if outcome == Outcome::Accepted { self.taken } else { seen };
         let taken = self.taken_at.map(|at| (at, self.place));
-        Some(Ended { outcome, text, confidence: self.confidence, latency_ms, taken })
+        Some(Ended { outcome, text, sentence: self.sentence, confidence: self.confidence, latency_ms, taken })
     }
 }
 

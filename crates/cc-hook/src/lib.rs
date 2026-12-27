@@ -5,7 +5,8 @@
 //! Contract (see docs/PLAN.md §2):
 //! - The hook callback ONLY classifies the key, consults [`SwallowState`], and sends a
 //!   [`HookEvent`] on the channel. It never blocks, never touches UIA/HTTP/overlay.
-//! - Swallowing: Tab / Ctrl+Tab / Esc are swallowed only while Tab is armed ([`SwallowState::arm_tab`]).
+//! - Swallowing: Tab / Ctrl+Tab / Esc are swallowed only while Tab is armed ([`SwallowState::arm_tab`]),
+//!   Ctrl+Alt+Right only where it asks for a sentence ([`SwallowState::take_sentence_key`]).
 //!   Left / Backspace are swallowed only while `now_ms < revert_until_ms` (then reported as
 //!   `RevertRequested`). Ctrl+Alt+Z is swallowed and reported as `RevertRequested` while there
 //!   is a fix to undo, unless the keyboard layout types a letter with it.
@@ -82,7 +83,10 @@ pub enum HookEvent {
     /// With the number that Tab was armed with when it was pressed ([`SwallowState::arm_tab`]),
     /// 0 when it went to the app.
     Tab(u64),
+    /// Like `Tab`; taken only while a sentence is on show.
     CtrlTab(u64),
+    /// Ctrl+Alt+Right: the user wants the rest of the sentence.
+    Sentence,
     Esc,
     Left,
     Right,
@@ -113,6 +117,10 @@ pub enum HookEvent {
 pub struct SwallowState {
     /// The picture of a ghost that Tab takes and Esc puts away, 0 for none.
     ghost: AtomicU64,
+    /// That picture is of a sentence, so Ctrl+Tab takes a word of it.
+    sentence: AtomicBool,
+    /// A sentence can be asked for in this field, so Ctrl+Alt+Right is ours.
+    asks: AtomicBool,
     /// Turns of the wheel so far.
     wheels: AtomicU64,
     /// Milliseconds since process start; Left/Backspace revert until then. The hook clears
@@ -295,10 +303,11 @@ impl SwallowState {
     pub fn with_keys(is_down: fn(u32) -> bool) -> SwallowState {
         SwallowState { is_down: IsDown(is_down), ..Default::default() }
     }
-    /// Tab takes, and Esc puts away, what picture `number` shows. Not when something has
-    /// happened since the event `passed` and the wheel turn `wheels` that would take the
-    /// picture away.
-    pub fn arm_tab(&self, number: u64, passed: u64, wheels: u64) -> bool {
+    /// Tab takes, and Esc puts away, what picture `number` shows; when that is a `sentence`,
+    /// Ctrl+Tab takes a word of it. Not when something has happened since the event `passed` and
+    /// the wheel turn `wheels` that would take the picture away.
+    pub fn arm_tab(&self, number: u64, sentence: bool, passed: u64, wheels: u64) -> bool {
+        self.sentence.store(sentence, Ordering::SeqCst);
         self.ghost.store(number, Ordering::SeqCst);
         // Afterwards, since the hook counts first and disarms then.
         let current = self.passed() == passed && self.wheels.load(Ordering::SeqCst) == wheels;
@@ -309,6 +318,10 @@ impl SwallowState {
     }
     pub fn disarm_tab(&self) {
         self.ghost.store(0, Ordering::SeqCst);
+    }
+    /// Whether Ctrl+Alt+Right asks for a sentence, or is the app's.
+    pub fn take_sentence_key(&self, on: bool) {
+        self.asks.store(on, Ordering::SeqCst);
     }
     /// There is a fix to undo: with Left or Backspace until `until_ms`, with Ctrl+Alt+Z until
     /// the next key.
@@ -572,14 +585,6 @@ impl ShadowBuffer {
     }
     pub fn text(&self) -> &str { &self.text }
     pub fn anchored(&self) -> bool { self.anchored }
-    /// Characters after the last whitespace (the partial word being typed).
-    pub fn current_word(&self) -> &str {
-        // `char_indices` + `len_utf8` so multi-byte whitespace (e.g. U+00A0) cannot split a char.
-        match self.text.char_indices().rev().find(|(_, c)| c.is_whitespace()) {
-            Some((i, c)) => &self.text[i + c.len_utf8()..],
-            None => &self.text,
-        }
-    }
     /// Text after the last sentence terminator (. ! ? or newline).
     pub fn last_sentence(&self) -> &str {
         match self.text.rfind(|c| matches!(c, '.' | '!' | '?' | '\n')) {
@@ -633,28 +638,37 @@ mod vk {
 ///
 /// Rules:
 /// - Ctrl+Alt+Z: `RevertRequested`, swallowed, while there is a fix to undo.
+/// - Ctrl+Alt+Right: `Sentence`, swallowed, where a sentence can be asked for.
 /// - Any other Alt combination (Alt+Tab, Alt+Left, Alt+F4 ...): `Other(vk)`, never swallowed.
-/// - Ctrl+Tab: `CtrlTab`, swallowed only while the ghost is visible.
+/// - Ctrl+Tab: `CtrlTab`, swallowed only while a sentence is on show. For a single word there is
+///   Tab, and Ctrl+Tab stays the browser's.
 /// - Ctrl+Left / Right / Backspace / Home / End / Up / Down / PgUp / PgDn move the caret or
 ///   delete by word, which the shadow buffer cannot model: `Nav`, never swallowed.
 ///   Every other Ctrl combination is `Other(vk)`, never swallowed.
-/// - Tab / Esc: swallowed only while the ghost is visible.
+/// - Tab / Esc: swallowed only while the ghost is visible. With Shift they are the app's: Tab
+///   then goes back to the field before.
 /// - Left / Backspace: inside the revert window they are swallowed and reported as
 ///   `RevertRequested`; otherwise plain `Left` / `Backspace`, passed through.
 /// - Ctrl+Z alone: `AppUndo`, passed through.
-fn decide(p: &Press, ghost: u64, in_revert_window: bool, undo: bool) -> (HookEvent, bool) {
+fn decide(p: &Press, ours: Ours) -> (HookEvent, bool) {
     use HookEvent as E;
 
+    let Ours { ghost, sentence, asks, in_revert_window, undo } = ours;
     let &Press { vk, ctrl, alt, .. } = p;
+    let ghost = if p.shift || p.win { 0 } else { ghost };
     if ctrl && alt && vk == vk::Z && undo {
         return (E::RevertRequested, true);
+    }
+    if ctrl && alt && vk == vk::RIGHT && asks && !p.shift && !p.win {
+        return (E::Sentence, true);
     }
     if alt {
         return (E::Other(vk), false);
     }
     if ctrl {
         return match vk {
-            vk::TAB => (E::CtrlTab(ghost), ghost != 0),
+            vk::TAB if sentence => (E::CtrlTab(ghost), ghost != 0),
+            vk::TAB => (E::CtrlTab(0), false),
             vk::BACK | vk::LEFT | vk::RIGHT | vk::HOME | vk::END | vk::UP | vk::DOWN
             | vk::PRIOR | vk::NEXT => (E::Nav, false),
             vk::Z if !p.shift && !p.win => (E::AppUndo, false),
@@ -673,6 +687,17 @@ fn decide(p: &Press, ghost: u64, in_revert_window: bool, undo: bool) -> (HookEve
         vk::HOME | vk::END | vk::UP | vk::DOWN | vk::PRIOR | vk::NEXT => (E::Nav, false),
         _ => (E::Other(vk), false),
     }
+}
+
+/// Which keys belong to this program at the moment.
+#[derive(Debug, Clone, Copy, Default)]
+struct Ours {
+    /// `SwallowState::ghost`.
+    ghost: u64,
+    sentence: bool,
+    asks: bool,
+    in_revert_window: bool,
+    undo: bool,
 }
 
 /// Whether a key press with this modifier state can produce text. Plain and Shift keys can;
@@ -826,13 +851,21 @@ impl Router {
         }
         // The window first: the app turns these off before it names another window.
         let here = state.is_for(p.window);
-        let ghost = if here { state.ghost.load(Ordering::SeqCst) } else { 0 };
-        let in_revert = here && p.now < state.revert_until_ms.load(Ordering::SeqCst);
-        let undo = here && state.undo.load(Ordering::SeqCst);
+        let ours = if here {
+            Ours {
+                ghost: state.ghost.load(Ordering::SeqCst),
+                sentence: state.sentence.load(Ordering::SeqCst),
+                asks: state.asks.load(Ordering::SeqCst),
+                in_revert_window: p.now < state.revert_until_ms.load(Ordering::SeqCst),
+                undo: state.undo.load(Ordering::SeqCst),
+            }
+        } else {
+            Ours::default()
+        };
         // Text keys (`decide` says Other), and Ctrl+Alt+Z in any case: Windows reports AltGr
         // that way, and AltGr+Z is a letter on some layouts (Polish).
         let altgr_z = p.vk == vk::Z && p.ctrl && p.alt && !p.win;
-        let (ev, swallow) = decide(&p, ghost, in_revert, undo);
+        let (ev, swallow) = decide(&p, ours);
         let typed = if altgr_z || (matches!(ev, HookEvent::Other(_)) && may_translate(p.ctrl, p.alt, p.win)) {
             text()
         } else {
@@ -1493,7 +1526,8 @@ mod tests {
     // ---- decide ----
 
     fn d(vk: u32, ctrl: bool, alt: bool, ghost: bool, revert: bool) -> (Option<E>, bool) {
-        let (event, swallow) = decide(&Press { vk, ctrl, alt, ..press(vk, 0) }, u64::from(ghost), revert, true);
+        let ours = Ours { ghost: ghost.into(), sentence: true, asks: false, in_revert_window: revert, undo: true };
+        let (event, swallow) = decide(&Press { vk, ctrl, alt, ..press(vk, 0) }, ours);
         (Some(event), swallow)
     }
 
@@ -1507,6 +1541,33 @@ mod tests {
     fn ctrl_tab_swallowed_only_when_ghost_visible() {
         assert_eq!(d(vk::TAB, true, false, true, false), (Some(E::CtrlTab(1)), true));
         assert_eq!(d(vk::TAB, true, false, false, false), (Some(E::CtrlTab(0)), false));
+    }
+
+    #[test]
+    fn ctrl_tab_is_the_browsers_while_only_a_word_is_on_show() {
+        let word = Ours { ghost: 1, ..Ours::default() };
+        assert_eq!(decide(&Press { ctrl: true, ..press(vk::TAB, 0) }, word), (E::CtrlTab(0), false));
+        assert_eq!(decide(&press(vk::TAB, 0), word), (E::Tab(1), true));
+    }
+
+    #[test]
+    fn tab_with_shift_goes_to_the_app() {
+        let ours = Ours { ghost: 1, sentence: true, ..Ours::default() };
+        let back = Press { shift: true, ..press(vk::TAB, 0) };
+        assert_eq!(decide(&back, ours), (E::Tab(0), false));
+        assert_eq!(decide(&Press { ctrl: true, ..back }, ours), (E::CtrlTab(0), false));
+    }
+
+    #[test]
+    fn ctrl_alt_right_asks_for_a_sentence_only_where_there_can_be_one() {
+        let asks = Ours { asks: true, ..Ours::default() };
+        let key = altgr(vk::RIGHT);
+        assert_eq!(decide(&key, asks), (E::Sentence, true));
+        assert_eq!(decide(&key, Ours::default()), (E::Other(vk::RIGHT), false));
+        for other in [Press { shift: true, ..key }, Press { win: true, ..key }, Press { ctrl: false, ..key }] {
+            assert_eq!(decide(&other, asks), (E::Other(vk::RIGHT), false), "{other:?}");
+        }
+        assert_eq!(decide(&Press { alt: false, ..key }, asks), (E::Nav, false));
     }
 
     #[test]
@@ -1540,9 +1601,9 @@ mod tests {
     #[test]
     fn ctrl_alt_z_undoes_only_when_there_is_something_to_undo() {
         for (ghost, revert) in [(false, false), (false, true), (true, false), (true, true)] {
-            let ghost = u64::from(ghost);
-            assert_eq!(decide(&altgr(vk::Z), ghost, revert, true), (E::RevertRequested, true));
-            assert_eq!(decide(&altgr(vk::Z), ghost, revert, false), (E::Other(vk::Z), false));
+            let ours = |undo| Ours { ghost: ghost.into(), in_revert_window: revert, undo, ..Ours::default() };
+            assert_eq!(decide(&altgr(vk::Z), ours(true)), (E::RevertRequested, true));
+            assert_eq!(decide(&altgr(vk::Z), ours(false)), (E::Other(vk::Z), false));
         }
     }
 
@@ -1551,7 +1612,7 @@ mod tests {
         assert_eq!(d(vk::Z, true, false, false, false), (Some(E::AppUndo), false));
         let ctrl_z = Press { ctrl: true, ..press(vk::Z, 0) };
         for other in [Press { shift: true, ..ctrl_z }, Press { win: true, ..ctrl_z }] {
-            assert_eq!(decide(&other, 0, false, false), (E::Other(vk::Z), false), "{other:?}");
+            assert_eq!(decide(&other, Ours::default()), (E::Other(vk::Z), false), "{other:?}");
         }
         assert_eq!(d(vk::Z, false, true, false, false), (Some(E::Other(vk::Z)), false));
         assert_eq!(d(vk::Z, false, false, false, false), (Some(E::Other(vk::Z)), false));
@@ -1672,24 +1733,6 @@ mod tests {
     }
 
     #[test]
-    fn current_word_cases() {
-        assert_eq!(buf("").current_word(), "");
-        assert_eq!(buf("hello").current_word(), "hello");
-        assert_eq!(buf("hello wor").current_word(), "wor");
-        assert_eq!(buf("hello ").current_word(), "");
-        assert_eq!(buf("a\tb\nc d").current_word(), "d");
-        assert_eq!(buf("foo  bar").current_word(), "bar");
-    }
-
-    #[test]
-    fn current_word_handles_multibyte_whitespace_and_text() {
-        // U+00A0 (2 bytes) and U+3000 (3 bytes) are whitespace per char::is_whitespace.
-        assert_eq!(buf("foo\u{a0}bar").current_word(), "bar");
-        assert_eq!(buf("foo\u{3000}ba").current_word(), "ba");
-        assert_eq!(buf("naïve café").current_word(), "café");
-    }
-
-    #[test]
     fn last_sentence_cases() {
         assert_eq!(buf("").last_sentence(), "");
         assert_eq!(buf("no terminator").last_sentence(), "no terminator");
@@ -1762,7 +1805,7 @@ mod tests {
         let k = kb(vk::TAB, 0, 0);
         assert!(!feed(WM_KEYDOWN, &k));
         assert_eq!(rx.try_recv(), Ok((1, E::Tab(0))), "a Tab that reaches the app is counted");
-        assert!(swallow.arm_tab(7, 1, 0));
+        assert!(swallow.arm_tab(7, true, 1, 0));
         assert!(feed(WM_KEYDOWN, &k));
         assert_eq!(rx.try_recv(), Ok((1, E::Tab(7))));
         assert!(feed(WM_SYSKEYDOWN, &k));
@@ -1792,7 +1835,7 @@ mod tests {
     fn proc_keys_in_another_window_are_let_through() {
         let (rx, swallow) = install_ctx();
         swallow.set_window(-1); // no window has this handle, so another one is in front
-        assert!(swallow.arm_tab(1, 0, 0));
+        assert!(swallow.arm_tab(1, true, 0, 0));
         for (n, (key, event)) in [(vk::TAB, E::Tab(0)), (vk::ESCAPE, E::Esc), (vk::BACK, E::Backspace), (vk::LEFT, E::Left)].into_iter().enumerate() {
             swallow.offer_undo(now_ms() + 60_000);
             assert!(!feed(WM_KEYDOWN, &kb(key, 0, 0)));
@@ -1939,7 +1982,7 @@ mod tests {
     #[test]
     fn proc_ignores_injected_own_tag_and_key_up() {
         let (rx, swallow) = install_ctx();
-        assert!(swallow.arm_tab(1, 0, 0));
+        assert!(swallow.arm_tab(1, true, 0, 0));
         let injected = kb(vk::TAB, LLKHF_INJECTED.0, 0);
         assert!(!feed(WM_KEYDOWN, &injected));
         assert_eq!(rx.try_recv(), Ok((1, E::Unseen)), "another program's key still reaches the app");
@@ -1976,7 +2019,7 @@ mod tests {
     #[test]
     fn proc_negative_code_passes_through() {
         let (rx, swallow) = install_ctx();
-        assert!(swallow.arm_tab(1, 0, 0));
+        assert!(swallow.arm_tab(1, true, 0, 0));
         let k = kb(vk::TAB, 0, 0);
         let r = unsafe { hook_proc(-1, WPARAM(WM_KEYDOWN as usize), LPARAM(&k as *const _ as isize)) };
         assert_ne!(r.0, 1);
@@ -2207,11 +2250,11 @@ mod tests {
     fn a_tab_right_after_the_wheel_is_the_apps() {
         for take_away in [Router::wheel as fn(&Router), |r| r.click(HERE), |r| r.foreign(0x41)] {
             let r = rig();
-            assert!(r.swallow.arm_tab(1, 0, 0));
+            assert!(r.swallow.arm_tab(1, true, 0, 0));
             take_away(&r.router);
             assert!(!r.plain(press(vk::TAB, 0)));
             // The orchestrator has not heard of it yet and has just seen the picture painted.
-            assert!(!r.swallow.arm_tab(2, 0, 0));
+            assert!(!r.swallow.arm_tab(2, true, 0, 0));
             assert!(!r.plain(press(vk::TAB, 0)));
         }
     }

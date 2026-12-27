@@ -13,7 +13,9 @@
 //! Conventions:
 //! * Timestamps are unix milliseconds.
 //! * A *completion* is an event whose source is [`Source::LlmComplete`]; every
-//!   other source produces a *fix* (auto-applied or suggested).
+//!   other source produces a *fix* (auto-applied or suggested). Its rule is `word` for a
+//!   single word, and `complete` for a sentence that the user asked for (up to 0.1.6 for every
+//!   suggestion). The confidence of the two is not measured the same way.
 //! * `rule_overrides` rows with `max_severity = 'suggest'` are demotions. A row
 //!   with `max_severity = 'auto'` is the marker left by
 //!   [`Store::clear_demotion`]: it records when the demotion was cleared so
@@ -154,7 +156,7 @@ impl Outcome {
 pub struct NewEvent {
     pub app_exe: String,
     pub source: Source,
-    /// e.g. "spell", "autocorrect", "sentence_capitalization", "complete"
+    /// e.g. "spell", "autocorrect", "sentence_capitalization", "word", "complete"
     pub rule: String,
     /// "S0".."S4"
     pub severity: String,
@@ -175,7 +177,7 @@ pub struct NewEvent {
 pub struct Metrics {
     /// All events in the window (fixes and completions).
     pub events: u64,
-    /// Characters of accepted completions plus characters of kept fixes.
+    /// Characters of accepted completions, less one for each Tab, plus characters of kept fixes.
     pub chars_saved: u64,
     /// Fixes applied automatically.
     pub fixes_auto: u64,
@@ -395,7 +397,7 @@ impl Store {
 
     /// Aggregate metrics over events with `ts >= since_unix_ms` (all if `None`).
     ///
-    /// `chars_saved` = characters of accepted completions + characters of the
+    /// `chars_saved` = characters of accepted completions, less the Tab + characters of the
     /// typed word for every kept fix.
     pub fn metrics(&self, since_unix_ms: Option<i64>) -> Result<Metrics> {
         let since = since_unix_ms.unwrap_or(i64::MIN);
@@ -403,7 +405,7 @@ impl Store {
         let mut m = tx.query_row(
             "SELECT COUNT(*), \
                COALESCE(SUM(CASE \
-                 WHEN source = 'llm_complete' AND outcome = 'accepted' THEN length(replacement) \
+                 WHEN source = 'llm_complete' AND outcome = 'accepted' THEN MAX(length(replacement) - 1, 0) \
                  WHEN source <> 'llm_complete' AND outcome = 'kept' THEN length(original) \
                  ELSE 0 END), 0), \
                COUNT(CASE WHEN source <> 'llm_complete' AND action = 'auto' THEN 1 END), \
@@ -472,13 +474,13 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Replacement text of completions the user accepted, newest first,
+    /// Sentences that the user accepted, newest first,
     /// optionally restricted to one app (exe names compare case-insensitively).
     pub fn recent_accepted(&self, n: usize, app_exe: Option<&str>) -> Result<Vec<String>> {
         let limit = i64::try_from(n).unwrap_or(i64::MAX);
         let mut stmt = self.conn.prepare_cached(
             "SELECT replacement FROM events \
-             WHERE source = 'llm_complete' AND outcome = 'accepted' \
+             WHERE source = 'llm_complete' AND rule = 'complete' AND outcome = 'accepted' \
                AND (?2 IS NULL OR app_exe = ?2 COLLATE NOCASE) \
              ORDER BY ts DESC, id DESC LIMIT ?1",
         )?;
@@ -636,7 +638,7 @@ impl Store {
                COUNT(CASE WHEN source <> 'llm_complete' AND outcome IN ('kept', 'accepted') THEN 1 END), \
                COUNT(CASE WHEN source <> 'llm_complete' AND outcome = 'reverted' THEN 1 END), \
                COALESCE(SUM(CASE \
-                 WHEN source = 'llm_complete' AND outcome = 'accepted' THEN length(replacement) \
+                 WHEN source = 'llm_complete' AND outcome = 'accepted' THEN MAX(length(replacement) - 1, 0) \
                  WHEN source <> 'llm_complete' AND outcome = 'kept' THEN length(original) \
                  ELSE 0 END), 0) \
              FROM events WHERE ts >= ?3 GROUP BY 1",
@@ -666,7 +668,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Distribution of `latency_ms` over completion events since `since_unix_ms`
+    /// Distribution of `latency_ms` over the words offered since `since_unix_ms`
     /// (all if `None`), in 20 ms buckets with an open `300+` bucket, plus nearest-rank
     /// p50/p95.
     pub fn latency_histogram(&self, since_unix_ms: Option<i64>) -> Result<LatencyHistogram> {
@@ -675,7 +677,7 @@ impl Store {
         let mut counts = vec![0u64; LATENCY_BUCKETS];
         let mut stmt = self.conn.prepare_cached(
             "SELECT MIN(MAX(latency_ms, 0) / ?2, ?3), COUNT(*) FROM events \
-             WHERE source = 'llm_complete' AND ts >= ?1 GROUP BY 1",
+             WHERE source = 'llm_complete' AND rule = 'word' AND ts >= ?1 GROUP BY 1",
         )?;
         let rows = stmt.query_map(params![since, i64::from(LATENCY_BUCKET_MS), last], |r| {
             Ok((r.get::<_, i64>(0)?, cnt(r.get(1)?)))
@@ -729,7 +731,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Completions shown and accepted per confidence decile since `since_unix_ms` (all if
+    /// Words shown and accepted per confidence decile since `since_unix_ms` (all if
     /// `None`). Always [`CONFIDENCE_BUCKETS`] rows, lowest confidence first.
     pub fn by_confidence(&self, since_unix_ms: Option<i64>) -> Result<Vec<ConfidenceBucket>> {
         let since = since_unix_ms.unwrap_or(i64::MIN);
@@ -741,7 +743,7 @@ impl Store {
         let mut stmt = self.conn.prepare_cached(
             "SELECT MIN(CAST(confidence * 10 + 0.0001 AS INTEGER), ?2), COUNT(*), \
                COUNT(CASE WHEN outcome = 'accepted' THEN 1 END) \
-             FROM events WHERE source = 'llm_complete' AND ts >= ?1 GROUP BY 1",
+             FROM events WHERE source = 'llm_complete' AND rule = 'word' AND ts >= ?1 GROUP BY 1",
         )?;
         let rows = stmt.query_map(params![since, last], |r| {
             Ok((r.get::<_, i64>(0)?, cnt(r.get(1)?), cnt(r.get(2)?)))
@@ -879,12 +881,12 @@ fn percentile(conn: &Connection, since: i64, n: u64, p: u64) -> Result<u32> {
     Ok(u32::try_from(v.max(0)).unwrap_or(u32::MAX))
 }
 
-/// Nearest-rank percentile of `latency_ms` among the `n` completion events since `since`.
+/// Nearest-rank percentile of `latency_ms` among the `n` words offered since `since`.
 fn completion_percentile(conn: &Connection, since: i64, n: u64, p: u64) -> Result<u32> {
     let rank = (n * p).div_ceil(100).max(1); // 1-based
     let offset = i64::try_from(rank - 1).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare_cached(
-        "SELECT latency_ms FROM events WHERE source = 'llm_complete' AND ts >= ?1 \
+        "SELECT latency_ms FROM events WHERE source = 'llm_complete' AND rule = 'word' AND ts >= ?1 \
          ORDER BY latency_ms LIMIT 1 OFFSET ?2",
     )?;
     let v = match stmt.query_row(params![since, offset], |r| r.get::<_, i64>(0)) {
@@ -1122,7 +1124,7 @@ mod tests {
         assert_eq!((m.completions_shown, m.completions_accepted, m.completions_typed), (9, 2, 3));
         assert_eq!((m.completions_undone, m.completions_ignored), (1, 1));
         assert_eq!((m.fixes_auto, m.fixes_kept, m.fixes_reverted), (2, 1, 0), "one is still open");
-        assert_eq!(m.chars_saved, 2 * 11 + 3, "undone text saved nothing");
+        assert_eq!(m.chars_saved, 2 * (11 - 1) + 3, "undone text saved nothing, and Tab is a key too");
         assert_eq!(s.recent_accepted(9, None).unwrap().len(), 2, "nor is it an example of the user's style");
     }
 
@@ -1294,7 +1296,7 @@ mod tests {
 
         let m = s.metrics(None).unwrap();
         assert_eq!(m.events, 7);
-        assert_eq!(m.chars_saved, 11 + 5 + 3);
+        assert_eq!(m.chars_saved, 10 + 4 + 3);
         assert_eq!(m.fixes_auto, 3);
         assert_eq!(m.fixes_reverted, 1);
         assert_eq!(m.suggestions_accepted, 1);
@@ -1311,7 +1313,7 @@ mod tests {
         assert_eq!(m.events, 5);
         assert_eq!(m.fixes_auto, 1);
         assert_eq!(m.fixes_reverted, 0);
-        assert_eq!(m.chars_saved, 19);
+        assert_eq!(m.chars_saved, 17);
         // remaining latencies sorted: 1 2 3 5 9 -> p50 = 3rd = 3, p95 = 5th = 9
         assert_eq!((m.p50_latency_ms, m.p95_latency_ms), (3, 9));
 
@@ -1387,6 +1389,9 @@ mod tests {
         // Equal ts: later id first.
         log_acc("chrome.exe", "chrome tie a", 400, true);
         log_acc("chrome.exe", "chrome tie b", 400, true);
+        // A single word says nothing about the user's style.
+        let word = s.log(&NewEvent { rule: "word".into(), ..completion("notepad.exe", "morning") }).unwrap();
+        s.set_outcome(word, Outcome::Accepted).unwrap();
         // A fix with Accepted must not appear.
         let fid = s.log(&fix("spell", Action::Suggested, "teh", "the")).unwrap();
         s.set_outcome(fid, Outcome::Accepted).unwrap();
@@ -1559,9 +1564,10 @@ mod tests {
         }
     }
 
-    /// A completion with the given confidence and latency, logged now.
+    /// A word with the given confidence and latency, logged now.
     fn complete_with(s: &Store, app: &str, conf: f32, latency_ms: u32, outcome: Option<Outcome>) -> i64 {
         let mut ev = event_in(app, Source::LlmComplete, Action::Suggested, "", "some text");
+        ev.rule = "word".into();
         ev.confidence = conf;
         ev.latency_ms = latency_ms;
         let id = s.log(&ev).unwrap();
@@ -1645,7 +1651,7 @@ mod tests {
                 accepted: 1,
                 fixes_kept: 0,
                 fixes_reverted: 0,
-                chars_saved: 11
+                chars_saved: 10
             }
         );
         assert_eq!((utc[1].fixes_reverted, utc[1].fixes_kept, utc[1].chars_saved), (1, 0, 0));
@@ -1687,10 +1693,11 @@ mod tests {
         for ms in [5, 19, 20, 45, 100, 299, 300, 900] {
             complete_with(&s, "a.exe", 0.5, ms, None);
         }
-        // A fix with a huge latency must not count.
-        let mut slow = fix("spell", Action::Auto, "teh", "the");
-        slow.latency_ms = 5000;
-        s.log(&slow).unwrap();
+        // Neither a fix nor a sentence counts here.
+        for mut slow in [fix("spell", Action::Auto, "teh", "the"), completion("a.exe", "and so on")] {
+            slow.latency_ms = 5000;
+            s.log(&slow).unwrap();
+        }
         // An old completion is excluded by `since`.
         let old = complete_with(&s, "a.exe", 0.5, 150, None);
         set_ts(&s, old, 1_000);

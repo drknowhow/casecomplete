@@ -43,6 +43,8 @@ pub enum Event {
     Status(Status),
     Token { gen: u64, text: String, logprob: Option<f32> },
     Done { gen: u64, result: Result<Completion> },
+    /// An [`Answer`] has been filled in.
+    Answered,
 }
 
 /// Progress line of a download.
@@ -153,7 +155,7 @@ impl Engine {
     }
 
     /// Asks for the `n` likeliest tokens after `prompt`; `answer` is filled in unless
-    /// `cancel` fires first.
+    /// `cancel` fires first, and an `Answered` follows.
     pub fn next_tokens(&self, prompt: String, n: u32, answer: Answer, cancel: CancellationToken) {
         let _ = self.tx.send(Cmd::NextTokens { prompt, n, answer, cancel });
     }
@@ -276,9 +278,9 @@ impl Keeper {
             Cmd::NextTokens { prompt, n, answer, cancel } => {
                 let Some(client) = self.server.as_ref().map(|s| s.ask.clone()) else {
                     put(&answer, Err("no model is running".into()));
-                    return;
+                    return (self.emit)(Event::Answered);
                 };
-                let open = self.asked();
+                let (emit, open) = (self.emit.clone(), self.asked());
                 tokio::spawn(async move {
                     // Dropping a withdrawn question closes its connection.
                     let top = tokio::select! {
@@ -289,6 +291,7 @@ impl Keeper {
                         answered(&open);
                     }
                     put(&answer, top.map_err(|e| format!("{e:#}")));
+                    emit(Event::Answered);
                 });
             }
         }

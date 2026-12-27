@@ -292,6 +292,25 @@ pub fn text_before_caret(max_chars: usize) -> Option<String> {
     })
 }
 
+/// Up to `max_chars` characters right after the caret, as [`text_before_caret`] gives those
+/// before it.
+pub fn text_after_caret(max_chars: usize) -> Option<String> {
+    with_uia("text_after_caret", |uia| unsafe {
+        let el = ok("GetFocusedElement", uia.GetFocusedElement())?;
+        if ok("CurrentIsPassword", el.CurrentIsPassword())?.as_bool() {
+            return None;
+        }
+        let range = caret_range(&el)?;
+        let n = i32::try_from(max_chars).unwrap_or(i32::MAX);
+        ok(
+            "MoveEndpointByUnit(End)",
+            range.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, n),
+        )?;
+        let text = ok("GetText", range.GetText(-1))?.to_string();
+        Some(normalise_newlines(&text).chars().take(max_chars).collect())
+    })
+}
+
 /// (font family, size in px)
 ///
 /// Size: UIA FontSize is in points; px = pt * dpi / 72 with the effective DPI of the

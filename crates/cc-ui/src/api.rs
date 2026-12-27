@@ -162,7 +162,7 @@ fn send(ctx: &Ctx, cmds: Vec<UiCommand>) -> Result<(), ApiError> {
 pub(crate) fn settings_json(s: &UiSettings) -> Value {
     let mut v = serde_json::to_value(s).unwrap_or(Value::Null);
     if let Some(o) = v.as_object_mut() {
-        o.insert("min_confidence".into(), json!(r3(f64::from(s.min_confidence))));
+        o.insert("word_confidence".into(), json!(r3(f64::from(s.word_confidence))));
         o.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
     }
     v
@@ -173,7 +173,6 @@ fn context_json(c: Option<&ContextSnapshot>) -> Value {
     let mut v = serde_json::to_value(c).unwrap_or(Value::Null);
     if let Some(o) = v.as_object_mut() {
         o.insert("confidence".into(), json!(r3(f64::from(c.confidence))));
-        o.insert("prompt_ms".into(), json!(r3(f64::from(c.prompt_ms))));
     }
     v
 }
@@ -399,7 +398,7 @@ struct Patch {
     pause_minutes: Option<u32>,
     level: Option<&'static str>,
     model: Option<String>,
-    min_confidence: Option<f32>,
+    word_confidence: Option<f32>,
     autostart: Option<bool>,
 }
 
@@ -414,7 +413,7 @@ fn canonical_level(value: &Value) -> Result<&'static str, ApiError> {
 }
 
 /// `POST /api/settings` with any of `enabled`, `pause_minutes`, `auto_fix_level`, `model`,
-/// `min_confidence`, `autostart`. Everything is validated before anything is sent; the
+/// `word_confidence`, `autostart`. Everything is validated before anything is sent; the
 /// reply is the settings as the page should now show them. `{"enabled": true}` also ends a
 /// pause, as in the orchestrator.
 fn post_settings(ctx: &Ctx, req: &Req) -> Res {
@@ -458,14 +457,14 @@ fn post_settings(ctx: &Ctx, req: &Req) -> Res {
                 cmds.push(UiCommand::SetModel(id.into()));
                 patch.model = Some(id.into());
             }
-            "min_confidence" => {
+            "word_confidence" => {
                 let c = value
                     .as_f64()
                     .filter(|c| (0.0..=1.0).contains(c))
-                    .ok_or_else(|| ApiError::bad("min_confidence must be a number from 0 to 1"))?
+                    .ok_or_else(|| ApiError::bad("word_confidence must be a number from 0 to 1"))?
                     as f32;
-                cmds.push(UiCommand::SetMinConfidence(c));
-                patch.min_confidence = Some(c);
+                cmds.push(UiCommand::SetWordConfidence(c));
+                patch.word_confidence = Some(c);
             }
             "autostart" => {
                 let on = value
@@ -493,8 +492,8 @@ fn post_settings(ctx: &Ctx, req: &Req) -> Res {
     if let Some(model) = patch.model {
         s.model = model;
     }
-    if let Some(c) = patch.min_confidence {
-        s.min_confidence = c;
+    if let Some(c) = patch.word_confidence {
+        s.word_confidence = c;
     }
     if let Some(on) = patch.autostart {
         s.autostart = on;

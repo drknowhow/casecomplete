@@ -26,6 +26,7 @@ mod privacy;
 #[cfg(test)]
 mod scenes;
 mod trace;
+mod word;
 use desk::{Desk, How};
 use fixwatch::FixWatch;
 use offer::{Gone, Offer, Taken};
@@ -50,7 +51,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MESSAGEBOX_STYLE,
 };
 
-const DEBOUNCE: Duration = Duration::from_millis(100);
+/// With no key for this long the user is taken to pause.
+const PAUSE: Duration = Duration::from_millis(100);
+/// This long after a key the app has put it into the text and moved the caret, as a rule.
+/// Reading the field shows when it takes longer.
+const KEY_LANDS: Duration = Duration::from_millis(30);
+/// A field that still lacks what was typed this long ago does not give it at all, such as a
+/// space at its end.
+const FIELD_LAGS: Duration = Duration::from_millis(150);
+/// Until then it is read again this often, since every read keeps its program busy.
+const LOOK_AGAIN_AFTER: Duration = Duration::from_millis(20);
+/// How long after a key the caret is looked at once more: a ghost drawn before the app has
+/// moved it stands in the wrong place.
+const CARET_LOOKS: [Duration; 2] = [KEY_LANDS, Duration::from_millis(120)];
+/// Length of a sentence in tokens, at most.
 const N_PREDICT: u32 = 24;
 const CONTEXT_CHARS: usize = 800;
 const REVERT_WINDOW_MS: u64 = 3000;
@@ -71,8 +85,12 @@ const CAPTURE_TURNS: u32 = 100;
 /// How long a fix waits for the language model's view of the word, with the keys free. A fix
 /// that needs that view and gets no answer in time, or before the next key, is not typed.
 const MODEL_CHECK_TIMEOUT: Duration = Duration::from_millis(300);
-/// Next-token candidates asked for in that check.
-const MODEL_CHECK_TOKENS: u32 = 40;
+/// Next-token candidates asked for at each word.
+const NEXT_TOKENS: u32 = 100;
+/// The first of them count for a fix. Its limits were tuned with that many (`fix_eval`).
+const FIX_TOKENS: usize = 40;
+/// From this confidence limit on, no words are offered.
+const NO_WORDS: f32 = 1.0;
 /// Rule of a spelling fix the language model chose (`App::settle`), so that its undos are
 /// counted, and it is demoted, apart from the typing model's fixes.
 const CONTEXT_RULE: &str = "spell_context";
@@ -86,8 +104,8 @@ const TERMINAL_EXES: &[&str] = &["windowsterminal.exe", "conhost.exe", "opencons
 const BURSTS_FAIL_EXES: &[&str] = &["notepad.exe"];
 
 enum Msg {
-    /// A hook event and how many keys and clicks had reached the app with it.
-    Key(u64, HookEvent),
+    /// A hook event, how many keys and clicks had reached the app with it, and when it came.
+    Key(u64, HookEvent, Instant),
     Engine(Event),
 }
 
@@ -120,6 +138,17 @@ enum Verdict {
     Leave(&'static str),
 }
 
+/// What a look at the field says about the shadow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    /// It describes the field.
+    Fits,
+    /// The field has not caught up with the keys yet, or is another one: look again.
+    Lags,
+    /// It does not, or this is no place for suggestions.
+    No,
+}
+
 /// A fix to compare against the field once its keys have landed (UIA fields only).
 #[derive(Clone, Copy)]
 struct FixCheck {
@@ -137,12 +166,14 @@ struct Settings {
     auto_fix_level: String,
     #[serde(default = "default_model")]
     model: String,
-    #[serde(default = "default_min_confidence")]
-    min_confidence: f32,
+    /// Not `min_confidence`, which 0.1.6 and earlier measured over a whole sentence.
+    #[serde(default = "default_word_confidence")]
+    word_confidence: f32,
 }
 
-fn default_min_confidence() -> f32 {
-    0.12
+/// Four of five words offered are right at this limit (`examples/word_eval.rs`).
+fn default_word_confidence() -> f32 {
+    0.7
 }
 
 fn default_model() -> String {
@@ -151,7 +182,7 @@ fn default_model() -> String {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { enabled: true, auto_fix_level: "S1".into(), model: default_model(), min_confidence: 0.12 }
+        Settings { enabled: true, auto_fix_level: "S1".into(), model: default_model(), word_confidence: default_word_confidence() }
     }
 }
 
@@ -204,17 +235,18 @@ struct App {
     denied_hwnd: isize,
     ui_state: Arc<UiState>,
     ui_cmds: Receiver<UiCommand>,
-    /// Tail of the prompt sent for the current completion, for the context panel.
-    last_prompt_tail: String,
+    /// What the model saw for the current suggestion, and the letters that were typed of its
+    /// first word, for the context panel.
+    context: (String, String),
     enabled: bool,
     paused_until: Option<Instant>,
     /// Rules the nightly tuning demoted to suggest-only.
     demoted: HashSet<String>,
     /// `(typed, fix)` pairs, lowercase, the user undid (`Store::undone_pairs`); never typed again.
     undone: HashSet<(String, String)>,
-    /// The prompt for the text before the word being typed, the model's answer to it, and
-    /// the token that withdraws the question: asked when the word started, so a fix at its
-    /// end rarely waits.
+    /// The prompt for the text before the word at the caret, the model's answer to it, and the
+    /// token that withdraws the question. Asked when the word before it ended: every letter of
+    /// the word is looked up in it, and a fix at its end rarely waits.
     ahead: Option<(String, Answer, CancellationToken)>,
     /// The last auto fix, until its outcome is known.
     fix_watch: Option<FixWatch>,
@@ -222,22 +254,18 @@ struct App {
     offer: Offer,
     /// Text taken from the last one, for as long as deleting it counts as undoing it.
     taken: Option<Taken>,
-    completion_latency_ms: u32,
-    /// Raw streamed text of the current completion, before healing strips the partial word.
-    raw: String,
-    /// The half-typed word the prompt was cut before; the completion must start with it.
-    heal: String,
-    /// The prompt was trimmed of trailing spaces the user already typed, so the completion
-    /// must begin with whitespace and the ghost shows it without.
-    need_space: bool,
-    last_prompt_ms: f32,
     /// The dashboard shows what the model saw for this event; None while that suggestion is
     /// still on show.
     context_event: Option<i64>,
     context_open: bool,
     tok_count: u32,
     logprob_sum: f32,
-    min_conf: f32,
+    /// A word is offered from this confidence on.
+    word_conf: f32,
+    /// The user has asked for a sentence.
+    wants_sentence: bool,
+    /// The user has put the suggestion for this word away.
+    put_away: bool,
     style_lines: Vec<String>,
     style_refreshed: Option<Instant>,
     last_tune: Option<Instant>,
@@ -264,19 +292,28 @@ struct App {
     ghost_visible: bool,
     /// Ghosts on their way to the screen: their number, and how far into the suggestion they go.
     pictures: VecDeque<(u64, usize)>,
+    /// Where the caret was when it was last drawn, and how many of the `CARET_LOOKS` since the
+    /// last key have been taken.
+    drawn_at: Option<cc_context::Rect>,
+    caret_looks: usize,
     /// Turns of the wheel handled, for `SwallowState::arm_tab`.
     wheels: u64,
     /// What the event being handled would hide the ghost for (`Trace`, `Gone`).
     hides: &'static str,
-    /// What was typed along or accepted from the current completion, so that later tokens
-    /// do not show it again.
-    consumed: String,
     gen: u64,
     cancel: CancellationToken,
+    /// A word is to be looked for, once the last key has landed.
     pending: bool,
+    /// Ahead of the clock while the app still takes in what was typed for the user.
     last_key: Instant,
-    req_started: Option<Instant>,
-    first_token_logged: bool,
+    /// When the event being handled left the hook.
+    arrived: Instant,
+    /// The same of the last key or click that is no Ctrl, Shift or the like.
+    pressed: Instant,
+    /// The count of keys (`applied`) at the last look that found the shadow right.
+    looked: Option<u64>,
+    /// Not before then is a field that lags read again.
+    look_again: Instant,
     swallow: Arc<SwallowState>,
     style: GhostStyle,
     last_exe: String,
@@ -320,6 +357,10 @@ impl App {
             undone: store.undone_pairs().unwrap_or_default().into_iter().collect(),
             store,
             last_key: desk.now(),
+            arrived: desk.now(),
+            pressed: desk.now(),
+            looked: None,
+            look_again: desk.now(),
             desk,
             policy: Policy::load(&profile.join("privacy.toml")),
             profile,
@@ -332,23 +373,20 @@ impl App {
             denied_hwnd: 0,
             ui_state,
             ui_cmds,
-            last_prompt_tail: String::new(),
+            context: Default::default(),
             enabled: settings.enabled,
             paused_until: None,
             ahead: None,
             fix_watch: None,
             offer: Offer::default(),
             taken: None,
-            completion_latency_ms: 0,
-            raw: String::new(),
-            heal: String::new(),
-            need_space: false,
-            last_prompt_ms: 0.0,
             context_event: None,
             context_open: false,
             tok_count: 0,
             logprob_sum: 0.0,
-            min_conf: settings.min_confidence,
+            word_conf: settings.word_confidence,
+            wants_sentence: false,
+            put_away: false,
             style_lines: Vec::new(),
             style_refreshed: None,
             last_tune: None,
@@ -376,14 +414,13 @@ impl App {
             ghost: String::new(),
             ghost_visible: false,
             pictures: VecDeque::new(),
+            drawn_at: None,
+            caret_looks: 0,
             wheels: 0,
             hides: "other",
-            consumed: String::new(),
             gen: 0,
             cancel: CancellationToken::new(),
             pending: false,
-            req_started: None,
-            first_token_logged: false,
             swallow,
             style: GhostStyle::default(),
             last_exe: String::new(),
@@ -414,7 +451,7 @@ impl App {
             enabled: self.enabled,
             auto_fix_level: level_name(&self.auto_level),
             model: self.model_id.clone(),
-            min_confidence: self.min_conf,
+            word_confidence: self.word_conf,
         };
         self.push_ui_settings();
         if let Ok(json) = serde_json::to_string_pretty(&s) {
@@ -447,7 +484,7 @@ impl App {
         let event = NewEvent {
             app_exe: self.last_exe.clone(),
             source: Source::LlmComplete,
-            rule: "complete".into(),
+            rule: if ended.sentence { "complete" } else { "word" }.into(),
             severity: "S4".into(),
             confidence: ended.confidence,
             context_before: None,
@@ -502,7 +539,7 @@ impl App {
                 paused_until_ms,
                 auto_fix_level: level_name(&self.auto_level),
                 model: self.model_id.clone(),
-                min_confidence: self.min_conf,
+                word_confidence: self.word_conf,
                 models,
                 profile_dir: self.profile.display().to_string(),
                 autostart: autostart::is_enabled(),
@@ -521,19 +558,19 @@ impl App {
         }
     }
 
-    fn record_context(&mut self, completion: &str, confidence: f32, privacy_block: Option<String>) {
+    /// Shows the current suggestion, or why there is none, on the dashboard's Context page.
+    fn record_context(&mut self, privacy_block: Option<String>) {
+        let (prompt_tail, typed) = self.context.clone();
         let snap = ContextSnapshot {
             ts_ms: unix_ms(),
             app_exe: self.last_exe.clone(),
             style_lines: self.style_lines.clone(),
-            prompt_tail: self.last_prompt_tail.clone(),
-            heal: self.heal.clone(),
-            need_space: self.need_space,
-            completion: completion.to_string(),
-            confidence,
-            tokens: self.tok_count,
-            latency_ms: self.completion_latency_ms,
-            prompt_ms: self.last_prompt_ms,
+            prompt_tail,
+            typed,
+            sentence: self.offer.sentence,
+            completion: self.offer.text.clone(),
+            confidence: self.offer.confidence,
+            latency_ms: self.offer.seen_after().map_or(0, |t| t.as_millis() as u32),
             outcome: None,
             privacy_block,
         };
@@ -550,8 +587,8 @@ impl App {
             UiCommand::PauseMinutes(m) => self.on_tray(TrayEvent::PauseMinutes(m)),
             UiCommand::SetAutoFixLevel(s) => self.on_tray(TrayEvent::AutoFixLevel(s)),
             UiCommand::SetModel(id) => self.on_tray(TrayEvent::Model(id)),
-            UiCommand::SetMinConfidence(c) => {
-                self.min_conf = c.clamp(0.0, 1.0);
+            UiCommand::SetWordConfidence(c) => {
+                self.word_conf = c.clamp(0.0, 1.0);
                 self.save_settings();
             }
             UiCommand::AddDictionaryWord(w) => {
@@ -644,6 +681,8 @@ impl App {
     /// no longer be: the next shadow is read from the field itself.
     fn forget_text(&mut self) {
         self.shadow.reset_unknown();
+        self.looked = None;
+        self.put_away = false;
         self.fix_check = None;
         self.taken = None;
         if let Some(w) = &mut self.fix_watch {
@@ -661,6 +700,8 @@ impl App {
     /// show and the undo of the last fix belong to the one before.
     fn leave_field(&mut self) {
         self.withdraw_undo();
+        self.swallow.take_sentence_key(false);
+        self.wants_sentence = false;
         self.hides = "window";
         self.cancel_ghost();
         self.hides = "other";
@@ -693,27 +734,64 @@ impl App {
         self.swallow.passed() > self.applied
     }
 
-    /// Takes the field's text as the shadow when it ends with what the shadow says was typed.
-    /// A field that only lags behind leaves the shadow alone; one that disagrees changed
-    /// behind the shadow's back, so it is read again once things settle.
-    fn adopt_field_text(&mut self) {
-        let Some(field) = self.desk.text_before_caret(CONTEXT_CHARS) else { return };
+    /// Compares the shadow with the field, once for each key. At the start of a word (`adopt`)
+    /// it also takes the field's text as the shadow: there may be more of it than was typed
+    /// here, and the app may have changed a letter.
+    fn look_at_field(&mut self, adopt: bool) -> Look {
+        if self.looked == Some(self.applied) {
+            return Look::Fits;
+        }
+        let known = self.shadow.text().len();
+        if !self.field_allowed() || self.in_terminal {
+            return Look::No;
+        }
+        if self.shadow.text().len() != known {
+            // Another field has the focus, and what was typed before belongs to the last one.
+            return Look::Lags;
+        }
+        let Some(field) = self.desk.text_before_caret(CONTEXT_CHARS) else {
+            // It has never given its text: there is only the shadow to go by.
+            return if self.text_hwnd == self.last_hwnd { Look::No } else { Look::Fits };
+        };
         self.text_hwnd = self.last_hwnd;
         if self.keys_in_flight() {
-            return;
+            return Look::Lags;
         }
         let field = fixgate::field_text(&field);
-        match fixgate::compare(&field, self.shadow.text()) {
-            fixgate::Tail::Same => self.take_text(&field),
-            fixgate::Tail::Behind => {}
+        let lags = match fixgate::compare(&field, self.shadow.text()) {
+            fixgate::Tail::Same => fixgate::spaces_at_end(&field) < fixgate::spaces_at_end(self.shadow.text()),
+            fixgate::Tail::Behind => true,
+            // What to make of that is up to the check of the fix.
+            fixgate::Tail::Different if self.fix_check.is_some() => return Look::No,
             fixgate::Tail::Different => {
                 log::debug!("field text differs from the shadow; reading it again");
                 self.resync_soon();
+                return Look::No;
             }
+        };
+        if lags && self.since(self.last_key) < FIELD_LAGS {
+            self.look_again = self.desk.now() + LOOK_AGAIN_AFTER;
+            return Look::Lags;
         }
+        // A longer text is not taken again and again, since that would move its start. Nor is one
+        // that a fix is still to be compared with: then the two would always agree.
+        let all = field.chars().count() < CONTEXT_CHARS;
+        if adopt && !lags && self.fix_check.is_none() && (all || !self.shadow.anchored()) {
+            self.take_text(&field);
+        }
+        self.looked = Some(self.applied);
+        Look::Fits
     }
 
+    /// Whether text may be typed into the focused field: an editable one, not a password, in an
+    /// app that the privacy settings allow.
     fn field_allowed(&mut self) -> bool {
+        let allowed = self.is_field_allowed();
+        self.swallow.take_sentence_key(allowed && self.engine_ready && !self.in_terminal);
+        allowed
+    }
+
+    fn is_field_allowed(&mut self) -> bool {
         match self.desk.focus_info() {
             Some(fi) => {
                 if !self.active() {
@@ -752,66 +830,130 @@ impl App {
         }
     }
 
-    fn request_completion(&mut self) {
-        self.pending = false;
+    /// Offers the word at the caret, the rest of it or the next one, when the model is sure
+    /// enough of it; or starts the sentence that the user has asked for. Stays `pending` until
+    /// the field shows the last key and the model has answered.
+    fn suggest(&mut self) {
         if self.keys_in_flight() {
-            self.pending = true;
             return;
         }
-        // No suggestions in a terminal: its text cannot be read back, so nothing could check
-        // that one still fits.
-        if !self.engine_ready || !self.field_allowed() || self.in_terminal {
+        let begins = self.shadow.text().chars().next_back().is_none_or(char::is_whitespace);
+        let first = begins || word::cut(self.shadow.text(), false).is_some_and(|cut| cut.typed.chars().count() == 1);
+        // Later letters of a word need no look unless one of them is offered something.
+        let known = !first && self.shadow.anchored() && self.desk.foreground() == self.last_window;
+        let look = if known { Look::Fits } else { self.look_at_field(true) };
+        if look == Look::Lags {
             return;
         }
-        self.adopt_field_text();
-        let ctx = self.shadow.text().to_string();
-        if ctx.trim().split_whitespace().count() < 2 {
+        let wanted = self.wants_sentence || (self.word_conf < NO_WORDS && !self.put_away);
+        let asked = look == Look::Fits && wanted && self.ask_about_word();
+        let answer = self.ahead.as_ref().filter(|_| asked).map(|(_, answer, _)| answer.clone());
+        let answer = answer.map(|a| a.lock().unwrap_or_else(|p| p.into_inner()).clone());
+        if let Some(None) = answer {
             return;
         }
-        if let Some(why) = privacy::sensitive(&ctx) {
-            log::debug!("privacy: no completion ({why})");
-            self.log_privacy(why);
-            self.last_prompt_tail.clear();
-            self.record_context("", 0.0, Some(why.to_string()));
+        if let Some(Some(Ok(top))) = answer {
+            match self.look_at_field(false) {
+                Look::Lags => return,
+                Look::Fits => self.offer_from(&top),
+                Look::No => {}
+            }
+        } else if begins && wanted && look == Look::Fits {
+            if let Some(why) = privacy::sensitive(word::window(self.shadow.text())) {
+                self.log_privacy(why);
+                self.context = Default::default();
+                self.record_context(Some(why.to_string()));
+            }
+        }
+        self.pending = false;
+        self.wants_sentence = false;
+    }
+
+    /// Shows a word out of the model's likeliest next tokens, if there is a good one. When the
+    /// user wants a sentence it begins with the likeliest word, and the model goes on from
+    /// there.
+    fn offer_from(&mut self, top: &[(String, f32)]) {
+        let sentence = self.wants_sentence;
+        let text = self.shadow.text();
+        let Some(cut) = word::cut(text, self.after_taken()) else { return };
+        let found = word::find(top, &cut, |w| self.checker.is_word(w, &self.dict));
+        let good = found.as_ref().is_some_and(|f| f.is_worth_a_tab() && f.confidence >= self.word_conf);
+        if (!good && !sentence) || privacy::sensitive(word::window(text)).is_some() {
             return;
         }
+        // On top of what stands behind the caret a ghost could not be read.
+        let behind = self.desk.text_after_caret(3).unwrap_or_default();
+        if !behind.split('\n').next().unwrap_or_default().trim().is_empty() {
+            self.trace.say("withheld", &self.last_exe, 0, "text behind the caret");
+            return;
+        }
+        let (lead, confidence) = found.map_or_else(Default::default, |f| (f.rest, f.confidence));
+        let context = (tail_chars(cut.before, 200), cut.typed.to_string());
+        let prompt = format!("{text}{lead}");
         self.cancel_ghost();
-        // Token healing: cut the prompt before a half-typed word so the model completes a
-        // whole word; the stream is then required to start with what was typed.
-        let partial = self.shadow.current_word().to_string();
-        let heal = if partial.chars().all(|c| c.is_alphanumeric() || c == '\'') && !partial.is_empty() {
-            partial
-        } else {
-            String::new()
-        };
-        // A prompt that ends in a space makes small base models answer with digits (bench:
-        // top-1 drops from 13% to ~1%), so the prompt always ends at a word and the
-        // completion must supply the space itself.
-        let cut = ctx[..ctx.len() - heal.len()].to_string();
-        let trimmed = cut.trim_end_matches(' ');
-        self.need_space = trimmed.len() < cut.len() && !trimmed.is_empty() && !trimmed.ends_with('\n');
-        let ctx = trimmed.to_string();
-        self.heal = heal;
-        self.raw.clear();
-        self.consumed.clear();
-        self.tok_count = 0;
-        self.logprob_sum = 0.0;
-        // Recently accepted sentences in this app give the base model your voice.
-        self.last_prompt_tail = ctx.chars().rev().take(200).collect::<Vec<_>>().into_iter().rev().collect();
-        let ctx = self.prompt_for(ctx);
-        self.gen += 1;
-        self.offer.asked = Some(self.last_key);
-        self.req_started = Some(self.desk.now());
-        self.first_token_logged = false;
-        self.desk.complete(self.gen, ctx, N_PREDICT, self.cancel.clone());
+        // With a space at its end small models answer with digits.
+        if sentence && prompt.ends_with(' ') {
+            return;
+        }
+        self.context = context;
+        self.offer = Offer::new(&lead, sentence, confidence, self.pressed);
+        self.ghost = lead;
+        self.caret_looks = 0;
+        if !self.ghost.is_empty() && !self.show_ghost() {
+            self.cancel_ghost();
+            return;
+        }
+        if sentence {
+            self.tok_count = 0;
+            self.logprob_sum = 0.0;
+            self.desk.complete(self.gen, self.prompt_for(&prompt), N_PREDICT, self.cancel.clone());
+        }
+    }
+
+    /// The user has just taken the text before the caret, so the word there is whole.
+    fn after_taken(&self) -> bool {
+        let len = self.shadow.text().chars().count();
+        self.taken.as_ref().is_some_and(|taken| taken.place.end == len)
+    }
+
+    /// The question to the model about the word at the caret. None when there is nothing to ask
+    /// about.
+    fn word_prompt(&self) -> Option<String> {
+        let before = word::cut(self.shadow.text(), self.after_taken())?.before;
+        (self.engine_ready && !before.trim().is_empty()).then(|| self.prompt_for(before))
+    }
+
+    /// Asks the model what may follow the text before the word at the caret, unless it has been
+    /// asked. False where nothing is to be asked.
+    fn ask_about_word(&mut self) -> bool {
+        let known = |app: &App, prompt: &String| app.ahead.as_ref().is_some_and(|(asked, ..)| asked == prompt);
+        let Some(prompt) = self.word_prompt() else { return false };
+        if known(self, &prompt) {
+            return true;
+        }
+        if !self.field_allowed() {
+            return false;
+        }
+        let for_words = !self.in_terminal && (self.word_conf < NO_WORDS || self.wants_sentence);
+        if !for_words && self.auto_level.is_none() {
+            return false;
+        }
+        // Looking at the focus may have found another field.
+        let Some(prompt) = self.word_prompt() else { return false };
+        if privacy::sensitive(word::window(self.shadow.text())).is_some() {
+            return false;
+        }
+        self.ask_model(prompt);
+        true
     }
 
     /// The model prompt for `ctx`: recently accepted sentences in this app give the base
-    /// model your voice. The model's second opinion on a fix uses the same prompt, so it
-    /// mostly reuses the completion's cached prefix.
-    fn prompt_for(&self, ctx: String) -> String {
+    /// model your voice. One text always gives one prompt, so a fix finds the answer about its
+    /// word.
+    fn prompt_for(&self, ctx: &str) -> String {
+        let ctx = word::window(ctx);
         if self.style_lines.is_empty() {
-            ctx
+            ctx.to_string()
         } else {
             format!("{}\n\n{}", self.style_lines.join("\n"), ctx)
         }
@@ -829,37 +971,22 @@ impl App {
         }
         let answer: Answer = Arc::new(Mutex::new(None));
         let cancel = CancellationToken::new();
-        self.desk.next_tokens(prompt.clone(), MODEL_CHECK_TOKENS, answer.clone(), cancel.clone());
+        self.desk.next_tokens(prompt.clone(), NEXT_TOKENS, answer.clone(), cancel.clone());
         self.ahead = Some((prompt, answer.clone(), cancel));
         answer
-    }
-
-    /// A word was just started: ask the model now what may follow the text before it, so a
-    /// fix at the word's end finds the answer there. Only where a completion could go.
-    fn ask_ahead(&mut self) {
-        if !self.engine_ready || self.auto_level.is_none() || !self.field_allowed() {
-            return;
-        }
-        let text = self.shadow.text();
-        let Some(last) = text.chars().last() else { return };
-        let before = text[..text.len() - last.len_utf8()].trim_end_matches(' ');
-        if before.trim().is_empty() || privacy::sensitive(before).is_some() {
-            return;
-        }
-        let prompt = self.prompt_for(before.to_string());
-        self.ask_model(prompt);
     }
 
     /// The model's answer about `ctx` if it is already in: one asked for when the word
     /// started. Never asks and never waits.
     fn model_top_now(&self, ctx: &str) -> Option<Vec<(String, f32)>> {
-        let prompt = self.prompt_for(ctx.to_string());
+        let prompt = self.prompt_for(ctx);
         let (asked, answer, _) = self.ahead.as_ref()?;
         if *asked != prompt {
             return None;
         }
-        let top = answer.lock().unwrap_or_else(|p| p.into_inner()).clone()?;
-        top.ok()
+        let mut top = answer.lock().unwrap_or_else(|p| p.into_inner()).clone()?.ok()?;
+        top.truncate(FIX_TOKENS);
+        Some(top)
     }
 
     /// The word to type for the spelling fix `c` once the language model has read `ctx`, the
@@ -872,11 +999,14 @@ impl App {
         if !self.engine_ready || ctx.trim().is_empty() {
             return if guess { Verdict::Leave("there is no model to ask") } else { Verdict::Type(c.replacement.clone()) };
         }
-        let answer = self.ask_model(self.prompt_for(ctx.to_string()));
+        let answer = self.ask_model(self.prompt_for(ctx));
         let top = match answer.lock().unwrap_or_else(|p| p.into_inner()).clone() {
             None => return Verdict::Wait,
             Some(Err(_)) => return Verdict::Leave("the model gave no answer"),
-            Some(Ok(top)) => top,
+            Some(Ok(mut top)) => {
+                top.truncate(FIX_TOKENS);
+                top
+            }
         };
         if !self.demoted.contains(CONTEXT_RULE) {
             let options = self.checker.typo_options(&c.original, &self.dict);
@@ -915,10 +1045,24 @@ impl App {
         } else {
             self.style.font_px = (rect.h as f32 * 0.8).clamp(11.0, 40.0);
         }
+        self.drawn_at = Some(rect);
         let number = self.desk.show_ghost(&self.ghost, rect.x + rect.w, rect.y, &self.style);
         // The ghost is what is left of the suggestion, so both end at the same place.
         self.pictures.push_back((number, self.offer.text.chars().count()));
         true
+    }
+
+    /// Draws the ghost again when the caret has moved since: the app may have been slower than
+    /// the drawing.
+    fn look_at_caret(&mut self) {
+        let Some(after) = CARET_LOOKS.get(self.caret_looks) else { return };
+        if !self.on_show() || self.keys_in_flight() || self.since(self.last_key) < *after {
+            return;
+        }
+        self.caret_looks += 1;
+        if self.desk.caret_rect() != self.drawn_at && !self.show_ghost() {
+            self.cancel_ghost();
+        }
     }
 
     /// Notes which ghosts have reached the screen since the last look. Returns the number of the
@@ -932,7 +1076,13 @@ impl App {
         while let Some((number, end)) = self.pictures.pop_front_if(|(n, _)| *n <= painted.shown) {
             // One that was replaced before its turn was never there.
             if number == painted.shown {
+                let first = self.offer.seen_after().is_none();
                 self.offer.seen(number, end, painted.at.unwrap_or_else(|| self.desk.now()));
+                if first {
+                    self.record_context(None);
+                    self.context_event = None;
+                    self.context_open = true;
+                }
                 self.trace.say("shown", &self.last_exe, self.ghost.chars().count(), "");
                 self.ghost_visible = true;
                 newest = Some(number);
@@ -944,7 +1094,7 @@ impl App {
     /// Lets Tab take the ghost once it is on the screen, and only as far as it is to be seen.
     fn look_at_pictures(&mut self) {
         if let Some(number) = self.note_painted() {
-            self.swallow.arm_tab(number, self.applied, self.wheels);
+            self.swallow.arm_tab(number, self.offer.sentence, self.applied, self.wheels);
         }
         let failed = self.desk.painted().failed;
         if self.pictures.front().is_some_and(|(number, _)| *number <= failed) {
@@ -1017,6 +1167,16 @@ impl App {
             self.resync_soon();
             return true;
         }
+        // The page may have changed the text or moved the caret in it.
+        let field = self.desk.text_before_caret(CONTEXT_CHARS).map(|t| fixgate::field_text(&t));
+        if field.is_some_and(|f| fixgate::compare(&f, self.shadow.text()) == fixgate::Tail::Different) {
+            log::info!("completion not inserted: the text before the caret is another one");
+            self.trace.say("hidden", &self.last_exe, 0, "text");
+            self.end_capture();
+            self.hides = "other";
+            self.resync_soon();
+            return true;
+        }
         let end = if whole { seen } else { ghost::next_word(&self.ghost[..seen]) };
         let rest = self.ghost.split_off(end);
         let text = std::mem::replace(&mut self.ghost, rest);
@@ -1037,21 +1197,25 @@ impl App {
         for c in text.chars() {
             self.shadow.push(c);
         }
+        self.looked = None;
         self.offer.take(&text, self.shadow.text().chars().count(), self.desk.now());
         self.trace.say("taken", &self.last_exe, text.chars().count(), "");
         let more = !self.ghost.is_empty();
+        // UIA calls into the target while it is still processing injected keys garble the text,
+        // so hold off for a while first.
+        self.last_key = self.desk.now() + inject_settle(text.chars().count());
         if more {
-            self.consumed.push_str(&text);
+            self.caret_looks = 0;
             if !self.show_ghost() {
                 self.cancel_ghost();
             }
         } else {
             self.cancel_ghost();
-            // Tab-Tab chaining: ask for the next sentence once the injected keys have been
-            // consumed. UIA calls into the target while it is still processing injected
-            // VK_PACKET events garble the text, so hold off for a while first.
-            self.last_key = self.desk.now() + inject_settle(text.chars().count());
+            // Tab after Tab: the next word follows. The model can be asked meanwhile.
             self.pending = true;
+            if let Some(prompt) = self.word_prompt().filter(|_| self.word_conf < NO_WORDS) {
+                self.ask_model(prompt);
+            }
         }
         true
     }
@@ -1395,6 +1559,7 @@ impl App {
         for ch in typed.chars() {
             self.shadow.push(ch);
         }
+        self.looked = None;
         self.last_key = self.desk.now() + inject_settle(del + typed.chars().count());
         self.pending = true;
         true
@@ -1706,6 +1871,8 @@ impl App {
         let modifier_only = matches!(ev, HookEvent::Other(vk) if is_modifier_vk(vk));
         if !modifier_only {
             self.withdraw_planned("typed ahead of it");
+            self.pressed = self.arrived;
+            self.wants_sentence = false;
         }
         if self.last_fix.is_some() && !modifier_only && ev != HookEvent::RevertRequested {
             self.withdraw_undo();
@@ -1723,16 +1890,19 @@ impl App {
                     if self.last_fix.is_some() {
                         return;
                     }
-                } else if c.is_alphanumeric() {
-                    let text = self.shadow.text();
-                    let prev = text[..text.len() - c.len_utf8()].chars().next_back();
-                    if prev.is_some_and(|p| p.is_whitespace() || fixgate::closes_word(p)) {
-                        self.ask_ahead();
-                    }
+                }
+                if c.is_whitespace() {
+                    self.put_away = false;
+                }
+                // At once, so that the answer is in when the key has landed. A fix that waits for
+                // its own answer goes first.
+                let first = word::cut(self.shadow.text(), false).is_some_and(|cut| cut.typed.chars().count() <= 1);
+                if first && self.planned.is_none() {
+                    self.ask_about_word();
                 }
                 if self.on_show() && self.ghost.starts_with(c) {
                     self.ghost.remove(0);
-                    self.consumed.push(c);
+                    self.caret_looks = 0;
                     self.offer.typed_along();
                     if self.ghost.trim().is_empty() || !self.show_ghost() {
                         self.cancel_ghost();
@@ -1751,12 +1921,14 @@ impl App {
                 if self.taken.as_ref().is_some_and(|taken| taken.deleted(len)) {
                     self.take_undone();
                 }
-                self.pending = true;
+                // Who deletes a word does not want it back.
+                self.pending = false;
             }
             HookEvent::Enter => {
                 self.shadow.push('\n');
                 self.cancel_ghost();
-                self.pending = true;
+                // It may have sent a message, and the field is about to be emptied.
+                self.pending = false;
             }
             HookEvent::Tab(picture) | HookEvent::CtrlTab(picture) => {
                 // A Tab the hook let through went to the app, so focus may have moved.
@@ -1765,11 +1937,22 @@ impl App {
                     self.resync_soon();
                 }
             }
+            HookEvent::Sentence => {
+                if !self.offer.sentence {
+                    self.hides = "other";
+                    self.cancel_ghost();
+                    self.wants_sentence = true;
+                    self.pending = true;
+                }
+            }
             HookEvent::Esc => {
+                // One that was swallowed was meant for a suggestion, also when that is just gone.
+                let put_away = !reached_app || self.on_show();
                 self.cancel_ghost();
                 if reached_app {
                     self.resync_soon();
                 }
+                self.put_away = put_away;
             }
             HookEvent::Other(vk) if is_modifier_vk(vk) => {}
             // The app moves the caret or edits the text only once it has handled the key.
@@ -1790,77 +1973,24 @@ impl App {
         }
     }
 
+    /// More of the sentence that the user has asked for.
     fn on_token(&mut self, gen: u64, text: String, logprob: Option<f32>) {
         if gen != self.gen {
             return;
         }
-        if let Some(lp) = logprob {
-            self.logprob_sum += lp;
-        }
+        self.logprob_sum += logprob.unwrap_or_default();
         self.tok_count += 1;
-        if !self.first_token_logged {
-            self.first_token_logged = true;
-            self.completion_latency_ms = self.since(self.last_key).as_millis() as u32;
-            if let Some(t0) = self.req_started {
-                log::info!(
-                    "latency: keystroke->first token {} ms (request->first {} ms)",
-                    self.completion_latency_ms,
-                    self.since(t0).as_millis()
-                );
-            }
-        }
-        // A newline in a ghost would submit the line in chat fields and terminals.
-        self.raw.push_str(&text.replace(['\r', '\n'], ""));
-        if degenerate(&self.raw) {
-            self.cancel_ghost();
-            return;
-        }
-        if self.need_space && !self.raw.is_empty() && !self.raw.starts_with(char::is_whitespace) {
-            log::debug!("continuation glued to the last word, dropped");
-            self.cancel_ghost();
-            return;
-        }
-        // Healing: the raw text must reproduce the half-typed word before the ghost begins.
-        let candidate = self.raw.trim_start();
-        let ghost = if self.heal.is_empty() {
-            if self.need_space { candidate.to_string() } else { self.raw.clone() }
-        } else {
-            match ghost::heal(candidate, &self.heal) {
-                ghost::Healed::Rest(rest) => rest.to_string(),
-                ghost::Healed::Short => return, // still consistent, wait for more
-                ghost::Healed::Differs => {
-                    log::debug!("the completion does not continue the half-typed word");
-                    self.cancel_ghost();
-                    return;
-                }
-            }
-        };
-        self.offer.text.clone_from(&ghost);
         self.offer.confidence = (self.logprob_sum / self.tok_count as f32).exp();
-        // What was typed along or accepted from this completion is no longer ghost text.
-        let Some(ghost) = ghost.strip_prefix(self.consumed.as_str()).map(str::to_string) else {
-            log::debug!("completion no longer matches what was typed");
+        // A newline in a ghost would submit the line in chat fields and terminals.
+        let text = text.replace(['\r', '\n'], "");
+        self.offer.text.push_str(&text);
+        self.ghost.push_str(&text);
+        if degenerate(&self.offer.text) {
             self.cancel_ghost();
             return;
-        };
-        if ghost.trim().is_empty() {
-            return;
         }
-        // Confidence gate on the running mean token probability, judged after a few tokens.
-        if self.tok_count >= 3 {
-            let conf = (self.logprob_sum / self.tok_count as f32).exp();
-            if conf < self.min_conf {
-                log::debug!("low confidence {conf:.2} < {:.2}, hidden", self.min_conf);
-                self.cancel_ghost();
-                return;
-            }
-        } else if !self.on_show() {
-            self.ghost = ghost;
-            return; // not enough evidence yet; keep accumulating silently
-        }
-        self.ghost = ghost;
         // The next key decides whether this ghost stays; not worth UIA calls before that.
-        if !self.keys_in_flight() && !self.show_ghost() && self.on_show() {
+        if !self.ghost.trim().is_empty() && !self.keys_in_flight() && !self.show_ghost() {
             self.cancel_ghost();
         }
     }
@@ -1878,22 +2008,11 @@ impl App {
                     c.prompt_ms,
                     c.predicted_ms
                 );
-                let conf = c.mean_logprob.map_or(1.0, f32::exp);
-                if c.text.trim().is_empty() || degenerate(&c.text) || conf < self.min_conf {
+                // One that cannot be drawn is no suggestion: Tab must not take it.
+                if self.ghost.trim().is_empty() || (!self.on_show() && !self.show_ghost()) {
                     self.cancel_ghost();
-                } else if self.ghost.trim().is_empty() {
-                    self.cancel_ghost();
-                } else {
-                    // Short completions never reached the 3-token gate; show them now. One that
-                    // cannot be drawn is no suggestion: Tab must not take it.
-                    if !self.on_show() && !self.show_ghost() {
-                        self.cancel_ghost();
-                        return;
-                    }
-                    self.offer.confidence = conf;
-                    self.last_prompt_ms = c.prompt_ms;
-                    self.record_context(&c.text, conf, None);
-                    self.context_open = true;
+                } else if self.context_open {
+                    self.record_context(None);
                 }
             }
             Err(e) => {
@@ -1950,6 +2069,8 @@ impl App {
         match event {
             Event::Token { gen, text, logprob } => self.on_token(gen, text, logprob),
             Event::Done { gen, result } => self.on_done(gen, result),
+            // `tick` follows, and looks for the answer that it waits for.
+            Event::Answered => {}
             Event::Status(status) => self.on_engine_status(status),
         }
     }
@@ -2011,6 +2132,7 @@ impl App {
         }
         if was_ready && !self.engine_ready {
             self.cancel_ghost();
+            self.swallow.take_sentence_key(false);
         }
         // What the model before was asked says nothing about this one.
         self.withdraw_planned("the model changed");
@@ -2047,7 +2169,7 @@ impl App {
                     "Ready"
                 };
                 let line = format!(
-                    "{state} · 24h: {} fixes kept, {} reverted, {} sentences accepted, {} chars saved, p50 {} ms",
+                    "{state} · 24h: {} fixes kept, {} reverted, {} suggestions taken, {} chars saved, p50 {} ms",
                     m.fixes_kept, m.fixes_reverted, m.completions_accepted, m.chars_saved, m.p50_latency_ms
                 );
                 if log_it {
@@ -2139,7 +2261,7 @@ impl App {
             if now >= check.give_up || check.hwnd != self.last_hwnd {
                 self.fix_check = None;
             } else if now >= check.due
-                && self.since(self.last_key) >= DEBOUNCE
+                && self.since(self.last_key) >= PAUSE
                 && self.replay_at.is_none()
                 && !self.keys_in_flight()
             {
@@ -2158,18 +2280,22 @@ impl App {
                 self.try_fix(p);
             }
         }
-        // A fix is compared with the field first: asking for a completion takes the field's
-        // text as the shadow, and then the two always agree.
-        if self.pending && self.planned.is_none() && self.fix_check.is_none() && self.since(self.last_key) >= DEBOUNCE {
-            self.request_completion();
+        if self.pending && self.planned.is_none() && self.since(self.last_key) >= KEY_LANDS && self.desk.now() >= self.look_again {
+            self.suggest();
         }
+        self.look_at_caret();
     }
 }
 
 fn run(rx: Receiver<Msg>, mut app: App) {
     loop {
-        match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(Msg::Key(seq, ev)) => app.on_key(seq, ev),
+        // A word is worth most early.
+        let rest = if app.pending { 5 } else { 20 };
+        match rx.recv_timeout(Duration::from_millis(rest)) {
+            Ok(Msg::Key(seq, ev, at)) => {
+                app.arrived = at;
+                app.on_key(seq, ev);
+            }
             Ok(Msg::Engine(event)) => app.on_engine(event),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -2191,6 +2317,11 @@ fn brief(why: &str) -> String {
 }
 
 /// Runaway output such as `100000000000` or `aaaaaaa` is never worth showing.
+fn tail_chars(text: &str, n: usize) -> String {
+    let skip = text.chars().count().saturating_sub(n);
+    text.chars().skip(skip).collect()
+}
+
 fn degenerate(text: &str) -> bool {
     let mut run = 0;
     let mut prev = None;
@@ -2310,7 +2441,7 @@ fn start() -> anyhow::Result<()> {
             .name("cc-keyfwd".into())
             .spawn(move || {
                 for (seq, ev) in krx {
-                    if tx.send(Msg::Key(seq, ev)).is_err() {
+                    if tx.send(Msg::Key(seq, ev, Instant::now())).is_err() {
                         break;
                     }
                 }
@@ -2327,8 +2458,8 @@ fn start() -> anyhow::Result<()> {
     if let Ok(level) = std::env::var("CC_AUTO_APPLY_UP_TO") {
         settings.auto_fix_level = level;
     }
-    if let Some(floor) = std::env::var("CC_MIN_CONFIDENCE").ok().and_then(|v| v.parse().ok()) {
-        settings.min_confidence = floor;
+    if let Some(limit) = std::env::var("CC_WORD_CONFIDENCE").ok().and_then(|v| v.parse().ok()) {
+        settings.word_confidence = limit;
     }
     settings.model = match std::env::var("CC_MODEL") {
         Ok(m) if cc_engine::model_spec(&m).is_some() => m,
@@ -2356,7 +2487,7 @@ fn start() -> anyhow::Result<()> {
     app.push_ui_settings();
     app.refresh_status(true);
     log::info!(
-        "casecomplete running. Tab accepts, Ctrl+Tab one word, Esc dismisses; auto-fix up to {:?}, Left/Backspace within 3 s reverts.",
+        "casecomplete running. Tab takes a suggestion, Esc puts it away, Ctrl+Alt+Right asks for a sentence; auto-fix up to {:?}, Left/Backspace within 3 s reverts.",
         app.auto_level
     );
     run(rx, app);

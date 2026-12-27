@@ -20,6 +20,7 @@ const ENTER: u32 = 0x0D;
 const BACK: u32 = 0x08;
 const ESC: u32 = 0x1B;
 const HOME: u32 = 0x24;
+const RIGHT: u32 = 0x27;
 const CAPS: u32 = 0x14;
 const LCTRL: u32 = 0xA2;
 const Z: u32 = 0x5A;
@@ -41,15 +42,28 @@ struct Field {
     element: u64,
     exe: &'static str,
     text: String,
+    /// What stands behind the caret.
+    behind: &'static str,
     /// It gives its text and its caret.
     readable: bool,
     caret_known: bool,
+    password: bool,
     /// Shortcuts that reached it.
     shortcuts: Vec<Key>,
 }
 
 fn field(window: isize, element: u64, exe: &'static str) -> Field {
-    Field { window, element, exe, text: String::new(), readable: true, caret_known: true, shortcuts: Vec::new() }
+    Field {
+        window,
+        element,
+        exe,
+        text: String::new(),
+        behind: "",
+        readable: true,
+        caret_known: true,
+        password: false,
+        shortcuts: Vec::new(),
+    }
 }
 
 /// A moment inside the work of the main loop.
@@ -95,13 +109,40 @@ struct Sim {
     /// What the user did: the key, None for the mouse, and the ghost that was on the screen
     /// when the app swallowed that key.
     log: RefCell<Vec<(Option<Key>, Option<String>)>>,
-    requests: RefCell<Vec<u64>>,
-    /// The model's view of a word, for every question.
+    /// The fields give this many characters less than were typed, and their caret stands there.
+    lag: Cell<usize>,
+    /// Where the last ghost was drawn.
+    drawn_x: Cell<i32>,
+    /// The sentences asked for: number and prompt.
+    requests: RefCell<Vec<(u64, String)>>,
+    /// The questions about a word.
+    questions: RefCell<Vec<Question>>,
+    /// The model's view of a word, for every question that it is asked while it is not `slow`.
     opinion: RefCell<Vec<(String, f32)>>,
+    /// It knows how this goes on, and is sure of it.
+    knows: Cell<&'static str>,
+    slow: Cell<bool>,
     meanwhile: RefCell<VecDeque<(When, Happening)>>,
 }
 
+struct Question {
+    prompt: String,
+    answer: Answer,
+    withdrawn: CancellationToken,
+}
+
 impl Sim {
+    /// The next word of `knows` when `prompt` ends with the words before it, else `opinion`.
+    fn view(&self, prompt: &str) -> Vec<(String, f32)> {
+        let text = self.knows.get();
+        let ends: Vec<usize> = text.match_indices(' ').map(|(at, _)| at).chain([text.len()]).collect();
+        match ends.into_iter().rev().find(|&to| to > 0 && prompt.ends_with(&text[..to])) {
+            Some(to) if to == text.len() => Vec::new(),
+            Some(to) => vec![(format!(" {}", text[to..].trim_start().split(' ').next().unwrap()), 0.9f32.ln())],
+            None => self.opinion.borrow().clone(),
+        }
+    }
+
     fn pass(&self, time: Duration) {
         self.now.set(self.now.get() + time);
     }
@@ -224,7 +265,7 @@ impl Desk for Sim {
             window: f.window,
             element: f.element,
             exe: f.exe.into(),
-            is_password: false,
+            is_password: f.password,
             is_editable: true,
             control_type: None,
         })
@@ -238,11 +279,18 @@ impl Desk for Sim {
     fn text_before_caret(&self, max_chars: usize) -> Option<String> {
         self.happens(When::Read);
         let field = &self.fields.borrow()[self.focus.get()];
-        let skip = field.text.chars().count().saturating_sub(max_chars);
-        field.readable.then(|| field.text.chars().skip(skip).collect())
+        let len = field.text.chars().count().saturating_sub(self.lag.get());
+        field.readable.then(|| field.text.chars().take(len).skip(len.saturating_sub(max_chars)).collect())
     }
+    fn text_after_caret(&self, max_chars: usize) -> Option<String> {
+        let field = &self.fields.borrow()[self.focus.get()];
+        field.readable.then(|| field.behind.chars().take(max_chars).collect())
+    }
+    /// A letter is 10 pixels wide, and a caret 1.
     fn caret_rect(&self) -> Option<Rect> {
-        self.fields.borrow()[self.focus.get()].caret_known.then_some(Rect { x: 10, y: 10, w: 1, h: 16 })
+        let field = &self.fields.borrow()[self.focus.get()];
+        let x = 10 * field.text.chars().count().saturating_sub(self.lag.get()) as i32;
+        field.caret_known.then_some(Rect { x, y: 10, w: 1, h: 16 })
     }
     fn font_at_caret(&self) -> Option<(String, f32)> {
         None
@@ -290,7 +338,8 @@ impl Desk for Sim {
         Ok(true)
     }
 
-    fn show_ghost(&self, text: &str, _x: i32, _y: i32, _style: &GhostStyle) -> u64 {
+    fn show_ghost(&self, text: &str, x: i32, _y: i32, _style: &GhostStyle) -> u64 {
+        self.drawn_x.set(x);
         let number = self.asked.get() + 1;
         self.asked.set(number);
         let painted = self.painted.get();
@@ -327,11 +376,14 @@ impl Desk for Sim {
     fn close_flyout(&self) {}
 
     fn load_model(&self, _id: &str) {}
-    fn complete(&self, gen: u64, _prompt: String, _n_predict: u32, _cancel: CancellationToken) {
-        self.requests.borrow_mut().push(gen);
+    fn complete(&self, gen: u64, prompt: String, _n_predict: u32, _cancel: CancellationToken) {
+        self.requests.borrow_mut().push((gen, prompt));
     }
-    fn next_tokens(&self, _prompt: String, _n: u32, answer: Answer, _cancel: CancellationToken) {
-        *answer.lock().unwrap() = Some(Ok(self.opinion.borrow().clone()));
+    fn next_tokens(&self, prompt: String, _n: u32, answer: Answer, withdrawn: CancellationToken) {
+        if !self.slow.get() {
+            *answer.lock().unwrap() = Some(Ok(self.view(&prompt)));
+        }
+        self.questions.borrow_mut().push(Question { prompt, answer, withdrawn });
     }
 }
 
@@ -386,8 +438,13 @@ fn scene(fields: Vec<Field>) -> Scene {
         waiting: RefCell::default(),
         log: RefCell::default(),
         painted: Cell::default(),
+        lag: Cell::new(0),
+        drawn_x: Cell::new(0),
         requests: RefCell::default(),
+        questions: RefCell::default(),
         opinion: RefCell::default(),
+        knows: Cell::new(""),
+        slow: Cell::new(false),
         meanwhile: RefCell::default(),
     });
     let store = Store::open(&dir.0.join("events.db")).unwrap();
@@ -413,7 +470,10 @@ impl Scene {
     /// One turn of the main loop, as in `run`.
     fn turn(&mut self) {
         match self.keys.try_recv() {
-            Ok((seq, ev)) => self.app.on_key(seq, ev),
+            Ok((seq, ev)) => {
+                self.app.arrived = self.sim.now();
+                self.app.on_key(seq, ev);
+            }
             Err(_) => self.sim.pass(Duration::from_millis(20)),
         }
         self.app.tick();
@@ -446,20 +506,34 @@ impl Scene {
         self.sim.meanwhile.borrow_mut().push_back((when, Box::new(happening)));
     }
 
+    /// The model answers the last question about a word, now or from here on.
+    fn expects(&mut self, words: &[(&str, f32)]) {
+        let view: Vec<(String, f32)> = words.iter().map(|(word, p)| (word.to_string(), p.ln())).collect();
+        if let Some(last) = self.sim.questions.borrow().last() {
+            *last.answer.lock().unwrap() = Some(Ok(view.clone()));
+        }
+        *self.sim.opinion.borrow_mut() = view;
+    }
+
     fn token(&mut self, text: &str, probability: f32) {
-        let gen = self.sim.requests.borrow().last().copied().expect("a request to the model");
+        let gen = self.sim.requests.borrow().last().expect("a request to the model").0;
         self.app.on_engine(Event::Token { gen, text: text.into(), logprob: Some(probability.ln()) });
         self.app.tick();
     }
 
-    /// The model writes `text`, a word at a time with the space before it.
+    /// The user asks for a sentence, and the model writes `text`, a word at a time with the
+    /// space before it.
     fn suggests(&mut self, text: &str) {
         self.wait(200);
-        text.split(' ').for_each(|word| self.token(&format!(" {word}"), 0.6));
+        let (first, rest) = text.split_once(' ').unwrap_or((text, ""));
+        self.expects(&[(&format!(" {first}"), 0.5)]);
+        self.sim.press(CtrlAlt(RIGHT));
+        self.wait(60);
+        rest.split_terminator(' ').for_each(|word| self.token(&format!(" {word}"), 0.6));
     }
 
     fn done(&mut self, text: &str) {
-        let gen = self.sim.requests.borrow().last().copied().unwrap();
+        let gen = self.sim.requests.borrow().last().unwrap().0;
         let result = Ok(Completion { text: format!(" {text}"), mean_logprob: Some(0.6f32.ln()), ..Completion::default() });
         self.app.on_engine(Event::Done { gen, result });
         self.app.tick();
@@ -467,6 +541,11 @@ impl Scene {
 
     fn ghost(&self) -> Option<String> {
         self.sim.ghost.borrow().clone()
+    }
+
+    /// How long the last suggestion took from the key to the screen, in milliseconds.
+    fn latency(&self) -> u32 {
+        self.app.store.recent_events(1, cc_store::EventKind::Complete).unwrap()[0].latency_ms
     }
 
     /// Shown, taken, typed by the user, undone, ignored.
@@ -772,10 +851,10 @@ fn letters_that_steer_the_pointer_do_not_become_text() {
 #[test]
 fn a_suggestion_that_cannot_be_drawn_neither_counts_nor_takes_the_tab() {
     let mut s = scene(vec![Field { caret_known: false, ..editor() }]);
+    s.expects(&[(" brown", 0.9)]);
     s.types("the quick ");
-    s.suggests("brown fox jumps over");
-    s.done("brown fox jumps over");
-    assert_eq!(s.ghost(), None);
+    s.press(CtrlAlt(RIGHT));
+    assert_eq!((s.ghost(), s.sim.requests.borrow().len()), (None, 0));
     s.press(Plain(TAB));
     assert_eq!(s.sim.text(0), "the quick \t");
     s.types("x");
@@ -869,8 +948,7 @@ fn a_ghost_painted_just_before_a_key_was_shown() {
     s.sim.paint();
     s.press(Char('x'));
     assert_eq!(s.counts(), [1, 0, 0, 0, 1]);
-    let shown = s.app.store.recent_events(1, cc_store::EventKind::Complete).unwrap();
-    assert!(shown[0].latency_ms >= 200, "{} ms, counted from the key before the question", shown[0].latency_ms);
+    assert_eq!(s.latency(), 65, "counted from the key that asked for it");
 }
 
 #[test]
@@ -901,14 +979,16 @@ fn a_ghost_that_can_no_longer_be_drawn_is_gone() {
 #[test]
 fn a_suggestion_is_not_drawn_into_another_field() {
     let mut s = scene(vec![field(1, 1, "chrome.exe"), field(1, 2, "chrome.exe")]);
+    s.expects(&[(" brown", 0.5)]);
     s.types("the quick ");
-    s.wait(200);
     s.switch_to(1);
-    s.suggests("brown fox jumps");
-    s.done("brown fox jumps");
-    assert_eq!((s.ghost(), s.counts()), (None, [0; 5]));
+    s.press(CtrlAlt(RIGHT));
+    s.wait(200);
+    assert_eq!((s.ghost(), s.sim.requests.borrow().len(), s.counts()), (None, 0, [0; 5]));
     // Nor when the focus moves while it is still being written.
     s.switch_to(0);
+    s.sim.click(0);
+    s.wait(300);
     s.types("and ");
     s.suggests("brown fox jumps");
     assert!(s.ghost().is_some());
@@ -926,7 +1006,7 @@ fn one_taken_while_the_model_still_writes_counts_as_taken() {
     s.press(Plain(TAB));
     assert_eq!(s.sim.text(0), "the quick brown fox jumps");
     assert_eq!(s.counts(), [1, 1, 0, 0, 0]);
-    assert_eq!(s.app.store.metrics(None).unwrap().chars_saved, 15);
+    assert_eq!(s.app.store.metrics(None).unwrap().chars_saved, 14, "Tab is a key too");
 }
 
 #[test]
@@ -1084,6 +1164,388 @@ fn the_wheel_does_not_take_the_undo_away() {
     assert_eq!(s.sim.text(0), "so thhe ");
 }
 
+// ---- one word ----
+
+/// The model is sure of the word that follows, and "brown" is on show.
+fn with_a_word() -> Scene {
+    let mut s = scene(vec![editor()]);
+    s.types("the quick");
+    s.expects(&[(" brown", 0.8), (" bright", 0.1)]);
+    s.types(" ");
+    s
+}
+
+#[test]
+fn the_next_word_is_offered_at_once_and_typed_with_tab() {
+    let mut s = with_a_word();
+    assert_eq!(s.ghost().as_deref(), Some("brown"));
+    s.press(Plain(TAB));
+    assert_eq!(s.sim.text(0), "the quick brown");
+    assert_eq!(s.counts(), [1, 1, 0, 0, 0]);
+    assert!(s.latency() <= 60, "{} ms", s.latency());
+    let event = &s.app.store.recent_events(1, cc_store::EventKind::Complete).unwrap()[0];
+    assert_eq!((event.rule.as_str(), event.replacement.as_str()), ("word", "brown"));
+    assert!((event.confidence - 0.8).abs() < 1e-3);
+    assert!(s.app.store.recent_accepted(9, None).unwrap().is_empty(), "a word is no example of the user's style");
+}
+
+#[test]
+fn one_question_serves_every_letter_of_a_word() {
+    let mut s = scene(vec![editor()]);
+    s.expects(&[(" brown", 0.3), (" bright", 0.2), (" fox", 0.3)]);
+    s.types("the quick ");
+    assert_eq!(s.ghost(), None, "not sure enough");
+    let asked = s.sim.questions.borrow().len();
+    s.types("b");
+    assert_eq!(s.ghost(), None);
+    s.types("r");
+    assert_eq!(s.ghost(), None);
+    s.types("i");
+    assert_eq!(s.ghost().as_deref(), Some("ght"));
+    s.types("g");
+    assert_eq!(s.ghost().as_deref(), Some("ht"), "it stays while the user types along");
+    assert_eq!(s.sim.questions.borrow().len(), asked);
+    s.types("ht ");
+    assert_eq!(s.counts(), [1, 0, 1, 0, 0], "typed by the user");
+}
+
+#[test]
+fn a_word_that_the_user_does_not_mean_gives_way_to_another() {
+    let mut s = with_a_word();
+    s.types("bri");
+    assert_eq!(s.ghost().as_deref(), Some("ght"));
+    s.press(Plain(TAB));
+    assert_eq!(s.sim.text(0), "the quick bright");
+    assert_eq!(s.counts(), [2, 1, 0, 0, 1]);
+}
+
+#[test]
+fn tab_after_tab_types_one_word_after_the_other() {
+    let mut s = scene(vec![editor()]);
+    s.types("see the");
+    s.sim.knows.set("see the quick brown fox jumps");
+    s.types(" ");
+    for (ghost, text) in [("quick", "see the quick"), (" brown", "see the quick brown"), (" fox", "see the quick brown fox")] {
+        s.wait(200);
+        assert_eq!(s.ghost().as_deref(), Some(ghost));
+        s.press(Plain(TAB));
+        assert_eq!(s.sim.text(0), text);
+    }
+    assert!((100..=200).contains(&s.latency()), "{} ms, from the Tab before", s.latency());
+    s.wait(200);
+    // The space of the next word is there to be typed, too.
+    s.types(" j");
+    assert_eq!(s.ghost().as_deref(), Some("umps"));
+    s.press(Plain(TAB));
+    assert_eq!(s.sim.text(0), "see the quick brown fox jumps");
+    s.types(" ");
+    assert_eq!(s.counts(), [4, 4, 0, 0, 0]);
+}
+
+#[test]
+fn a_second_tab_before_the_next_word_is_there_is_the_apps() {
+    let mut s = scene(vec![editor()]);
+    s.sim.knows.set("see the quick brown fox");
+    s.types("see the ");
+    s.sim.press(Plain(TAB));
+    s.turn();
+    s.sim.press(Plain(TAB));
+    s.wait(500);
+    assert_eq!(s.sim.text(0), "see the quick\t");
+}
+
+#[test]
+fn a_word_taken_and_deleted_again_counts_as_undone_and_does_not_come_back() {
+    let mut s = with_a_word();
+    s.press(Plain(TAB));
+    for _ in 0..5 {
+        s.press(Plain(BACK));
+        s.wait(200);
+        assert_eq!(s.ghost(), None, "after {:?}", s.sim.text(0));
+    }
+    assert_eq!((s.sim.text(0).as_str(), s.counts()), ("the quick ", [1, 0, 0, 1, 0]));
+    s.types("b");
+    assert_eq!(s.ghost().as_deref(), Some("rown"), "a letter brings it back");
+}
+
+#[test]
+fn a_late_answer_is_for_the_letters_typed_by_then() {
+    let mut s = scene(vec![editor()]);
+    s.sim.slow.set(true);
+    s.types("the quick br");
+    s.wait(300);
+    assert_eq!(s.ghost(), None);
+    s.expects(&[(" brown", 0.8), (" bright", 0.1)]);
+    s.wait(20);
+    assert_eq!(s.ghost().as_deref(), Some("own"));
+    // One that comes when the word is over is for nothing.
+    s.types("ead a");
+    let questions = s.sim.questions.borrow();
+    let (prompt, late) = questions.iter().map(|q| (q.prompt.as_str(), &q.answer)).next_back().unwrap();
+    assert_eq!(prompt, "the quick bread");
+    assert!(questions.iter().rev().skip(1).all(|q| q.withdrawn.is_cancelled()));
+    *late.lock().unwrap() = Some(Err("gone".into()));
+    drop(questions);
+    s.wait(100);
+    assert_eq!((s.ghost(), s.app.pending), (None, false));
+}
+
+#[test]
+fn a_word_waits_until_the_field_shows_the_last_key() {
+    let mut s = scene(vec![editor()]);
+    s.expects(&[(" brown", 0.8), (" bright", 0.1)]);
+    s.types("the quick");
+    s.sim.lag.set(1);
+    s.sim.press(Char(' '));
+    s.wait(100);
+    assert_eq!(s.ghost(), None, "the caret is not there yet");
+    s.sim.lag.set(0);
+    s.wait(40);
+    assert_eq!((s.ghost().as_deref(), s.sim.drawn_x.get()), (Some("brown"), 101));
+    assert!(s.app.shadow.text().ends_with("quick "), "the space is not lost");
+    // One that never gives a space at its end.
+    s.types("red");
+    s.sim.lag.set(1);
+    s.expects(&[(" brown", 0.8)]);
+    s.sim.press(Char(' '));
+    s.wait(200);
+    assert_eq!(s.ghost().as_deref(), Some("brown"));
+    assert!(s.app.shadow.text().ends_with("red "));
+}
+
+#[test]
+fn a_ghost_follows_a_caret_that_moves_late() {
+    let mut s = with_a_word();
+    s.sim.lag.set(1);
+    s.sim.press(Char('b'));
+    s.turn();
+    assert_eq!((s.ghost().as_deref(), s.sim.drawn_x.get()), (Some("rown"), 101), "over the letter");
+    s.sim.lag.set(0);
+    s.wait(150);
+    assert_eq!((s.ghost().as_deref(), s.sim.drawn_x.get()), (Some("rown"), 111));
+    s.press(Plain(TAB));
+    assert_eq!(s.sim.text(0), "the quick brown");
+}
+
+#[test]
+fn a_fix_gets_its_answer_before_the_next_word_is_asked_for() {
+    let mut s = scene(vec![editor()]);
+    s.sim.slow.set(true);
+    s.types("we meet next morth");
+    let asked = s.sim.questions.borrow().len();
+    s.sim.press(Char(' '));
+    s.wait(100);
+    assert_eq!(s.sim.questions.borrow().len(), asked, "the slot is still in use");
+    assert_eq!(s.sim.questions.borrow().last().unwrap().prompt, "we meet next");
+    s.expects(&[(" month", 0.8), (" week", 0.1), (" of", 0.001)]);
+    s.wait(100);
+    assert_eq!(s.sim.text(0), "we meet next month ");
+    s.wait(300);
+    s.expects(&[(" because", 0.8)]);
+    s.wait(100);
+    assert_eq!(s.sim.questions.borrow().last().unwrap().prompt, "we meet next month");
+    assert_eq!(s.ghost().as_deref(), Some("because"));
+}
+
+#[test]
+fn a_fix_looks_at_the_first_forty_candidates_only() {
+    // The word as typed counts as much as the last of them. Against one as unlikely as " of"
+    // the month wins, against the others it does not.
+    for (rank, fixed) in [(40, "month"), (41, "morth")] {
+        let mut s = scene(vec![editor()]);
+        let mut view = vec![(" month", 0.03)];
+        view.resize(rank - 1, (" 1", 0.02));
+        view.push((" of", 0.0001));
+        s.expects(&view);
+        s.types("we meet next morth ");
+        assert_eq!(s.sim.text(0), format!("we meet next {fixed} "), "{rank}");
+    }
+}
+
+#[test]
+fn no_word_is_offered_where_it_does_not_belong() {
+    let terminal = Field { readable: false, ..field(1, 1, "windowsterminal.exe") };
+    let password = Field { password: true, ..editor() };
+    let denied = field(1, 1, "keepassxc.exe");
+    let in_the_middle = Field { behind: " fox jumps", ..editor() };
+    for (field, asks) in [(terminal, true), (password, false), (denied, false), (in_the_middle, true)] {
+        let name = format!("{} {:?}", field.exe, field.behind);
+        let mut s = scene(vec![field]);
+        s.expects(&[(" brown", 0.8)]);
+        s.types("the quick ");
+        s.wait(300);
+        assert_eq!((s.ghost(), s.counts()), (None, [0; 5]), "{name}");
+        assert_eq!(!s.sim.questions.borrow().is_empty(), asks, "{name}: fixes may ask in a terminal");
+        s.press(Plain(TAB));
+        assert_eq!(s.sim.text(0), "the quick \t", "{name}");
+    }
+    let mut s = scene(vec![Field { behind: " \nfox jumps", ..editor() }]);
+    s.expects(&[(" brown", 0.8)]);
+    s.types("the quick ");
+    assert!(s.ghost().is_some(), "the next line is free");
+}
+
+#[test]
+fn nothing_is_asked_about_a_secret() {
+    let mut s = scene(vec![editor()]);
+    s.expects(&[(" brown", 0.8)]);
+    s.types("my password: hunter2 ");
+    s.wait(200);
+    assert_eq!(s.ghost(), None);
+    let asked = s.sim.questions.borrow();
+    assert!(asked.iter().all(|q| !q.prompt.contains("hunter")), "{:?}", asked.iter().map(|q| &q.prompt).collect::<Vec<_>>());
+}
+
+#[test]
+fn esc_puts_words_away_until_the_next_one() {
+    let mut s = with_a_word();
+    s.sim.press(Plain(TAB));
+    s.sim.press(Plain(ESC));
+    s.expects(&[(" fox", 0.9)]);
+    s.wait(300);
+    assert_eq!((s.sim.text(0).as_str(), s.ghost()), ("the quick brown", None), "nor the next one");
+    let mut s = with_a_word();
+    s.press(Plain(ESC));
+    s.wait(300);
+    assert_eq!((s.ghost(), s.counts()), (None, [1, 0, 0, 0, 1]));
+    s.types("br");
+    s.wait(300);
+    assert_eq!(s.ghost(), None);
+    s.expects(&[(" brown", 0.8)]);
+    s.types("ead ");
+    assert_eq!(s.ghost().as_deref(), Some("brown"));
+}
+
+#[test]
+fn words_can_be_turned_off_alone_and_so_can_fixes() {
+    let mut s = scene(vec![editor()]);
+    s.app.word_conf = NO_WORDS;
+    s.expects(&[(" brown", 1.0)]);
+    s.types("so thhe ");
+    s.wait(300);
+    assert_eq!((s.sim.text(0).as_str(), s.ghost()), ("so the ", None));
+    let mut s = scene(vec![editor()]);
+    s.app.auto_level = None;
+    s.expects(&[(" brown", 0.8)]);
+    s.types("so thhe ");
+    assert_eq!((s.sim.text(0).as_str(), s.ghost().as_deref()), ("so thhe ", Some("brown")));
+}
+
+#[test]
+fn a_page_that_changes_the_text_does_not_get_the_word() {
+    let mut s = with_a_word();
+    s.sim.fields.borrow_mut()[0].text = "something else entirely".into();
+    s.press(Plain(TAB));
+    assert_eq!(s.sim.text(0), "something else entirely");
+    assert_eq!((s.ghost(), s.counts()), (None, [1, 0, 0, 0, 0]));
+}
+
+#[test]
+fn text_that_was_there_before_is_read_first() {
+    // The focus came by itself, so there was no click after which the field is read.
+    let mut s = scene(vec![editor(), Field { text: "Dear Anna, see you ".into(), ..field(2, 1, "mail.exe") }]);
+    s.expects(&[(" tomorrow", 0.8), (" there", 0.1)]);
+    s.switch_to(1);
+    s.types("t");
+    s.wait(60);
+    assert_eq!(s.ghost().as_deref(), Some("omorrow"));
+    assert_eq!(s.sim.questions.borrow().last().unwrap().prompt, "Dear Anna, see you");
+}
+
+#[test]
+fn a_message_that_was_sent_says_nothing_about_the_next_one() {
+    for at_once in [true, false] {
+        let mut s = scene(vec![field(1, 1, "chat.exe")]);
+        s.expects(&[(" tomorrow", 0.8), ("Tomorrow", 0.8)]);
+        s.types("see you there\n");
+        // The program sends it with Enter and empties the box.
+        if !at_once {
+            s.wait(400);
+            assert_eq!(s.ghost(), None);
+        }
+        s.sim.fields.borrow_mut()[0].text.clear();
+        s.sim.press(Char('t'));
+        s.wait(300);
+        assert_eq!((s.ghost(), s.app.shadow.text()), (None, "t"), "at once: {at_once}");
+        s.types("he quick ");
+        assert_eq!(s.sim.questions.borrow().last().unwrap().prompt, "the quick", "at once: {at_once}");
+    }
+}
+
+// ---- a sentence, when it is asked for ----
+
+#[test]
+fn a_sentence_goes_on_from_the_word_on_show() {
+    let mut s = with_a_word();
+    s.types("b");
+    assert_eq!(s.ghost().as_deref(), Some("rown"));
+    s.press(CtrlAlt(RIGHT));
+    assert_eq!(s.sim.requests.borrow().last().unwrap().1, "the quick brown");
+    [" fox", " jumps"].into_iter().for_each(|w| s.token(w, 0.1));
+    assert_eq!(s.ghost().as_deref(), Some("rown fox jumps"), "however unsure the model is");
+    s.sim.lag.set(5);
+    s.press(Ctrl(TAB));
+    s.sim.lag.set(0);
+    s.wait(200);
+    assert_eq!((s.sim.text(0).as_str(), s.ghost().as_deref()), ("the quick brown ", Some("fox jumps")));
+    assert_eq!(s.sim.drawn_x.get(), 161, "behind it, although the program was slow");
+    s.press(Plain(TAB));
+    assert_eq!(s.sim.text(0), "the quick brown fox jumps");
+    assert_eq!(s.counts(), [2, 1, 0, 0, 0], "the word gave way to the sentence, which says nothing about it");
+    assert_eq!(s.app.store.recent_accepted(9, None).unwrap(), ["rown fox jumps"]);
+}
+
+#[test]
+fn a_sentence_can_be_had_when_no_word_is_on_show() {
+    let mut s = scene(vec![editor()]);
+    s.expects(&[(" brown", 0.2), (" bright", 0.1)]);
+    s.types("the quick ");
+    assert_eq!(s.ghost(), None);
+    s.press(CtrlAlt(RIGHT));
+    assert_eq!(s.ghost().as_deref(), Some("brown"));
+    s.token(" fox", 0.3);
+    // The key repeats while it is held down.
+    s.press(CtrlAlt(RIGHT));
+    assert_eq!((s.ghost().as_deref(), s.sim.requests.borrow().len()), (Some("brown fox"), 1));
+    s.types("x");
+    s.token(" jumps", 0.3);
+    assert_eq!(s.ghost(), None, "what still comes is for nothing");
+    assert_eq!(s.counts(), [1, 0, 0, 0, 1]);
+    // After a word that is whole.
+    s.expects(&[(" the", 0.8)]);
+    s.types(" the");
+    s.press(CtrlAlt(RIGHT));
+    s.token(" lazy", 0.3);
+    assert_eq!(s.ghost().as_deref(), Some(" lazy"));
+}
+
+#[test]
+fn the_sentence_key_is_the_apps_where_there_is_no_sentence() {
+    let key = CtrlAlt(RIGHT);
+    let mut s = scene(vec![Field { readable: false, ..field(1, 1, "windowsterminal.exe") }]);
+    s.types("the quick ");
+    s.press(key);
+    assert_eq!(s.sim.fields.borrow()[0].shortcuts, [key]);
+    let mut s = scene(vec![editor()]);
+    s.types("the quick ");
+    s.app.on_tray(TrayEvent::PauseMinutes(1));
+    s.press(key);
+    assert_eq!(s.sim.fields.borrow()[0].shortcuts, [key], "paused");
+    let mut s = scene(vec![editor()]);
+    s.types("the quick ");
+    s.app.on_engine(Event::Status(Status::Starting { model: DEFAULT_MODEL.into() }));
+    s.press(key);
+    assert_eq!(s.sim.fields.borrow()[0].shortcuts, [key], "no model");
+}
+
+#[test]
+fn ctrl_tab_and_shift_tab_are_the_apps_while_a_word_is_on_show() {
+    let mut s = with_a_word();
+    s.press(Ctrl(TAB));
+    assert_eq!(s.sim.fields.borrow()[0].shortcuts, [Ctrl(TAB)]);
+    assert_eq!((s.sim.text(0).as_str(), s.ghost()), ("the quick ", None));
+}
+
 // ---- everything at once ----
 
 /// A small fixed-seed generator, so a failure can be run again.
@@ -1109,6 +1571,8 @@ fn no_key_is_lost_doubled_or_misplaced(seeds: std::ops::Range<u64>) {
         let mut s = scene(vec![editor(), field(2, 1, if seed % 2 == 0 { "notepad.exe" } else { "mail.exe" })]);
         let mut expected: [Vec<(&str, &str)>; 2] = Default::default();
         let mut at = 0;
+        // Words are on offer all the time, and nobody takes them.
+        s.expects(&[(" quick", 0.8), (" with", 0.1), (" and", 0.05)]);
         for _ in 0..40 {
             let word = WORDS[dice.roll(7) as usize];
             expected[at].push(word);
@@ -1152,6 +1616,8 @@ fn no_key_is_lost_doubled_or_misplaced(seeds: std::ops::Range<u64>) {
                 2 => s.sim.wheel(),
                 3 => {
                     s.wait(200);
+                    s.sim.press(CtrlAlt(RIGHT));
+                    s.wait(60);
                     if !s.sim.requests.borrow().is_empty() {
                         [" brown", " fox", " jumps"].into_iter().for_each(|w| s.token(w, 0.6));
                     }
@@ -1216,13 +1682,20 @@ fn no_key_is_lost_doubled_or_misplaced_10() {
     no_key_is_lost_doubled_or_misplaced(55..61);
 }
 
+/// Where the word at the start of `rest` ends, after the space before it.
+fn word_end(rest: &str) -> usize {
+    let start = rest.len() - rest.trim_start().len();
+    rest[start..].find(' ').map_or(rest.len(), |at| start + at)
+}
+
 /// What the field may hold after what the user did since it held `text`, while `PHRASE` was
-/// suggested. The app may decline a Tab it swallowed; then the suggestion is over. A click or a
+/// suggested, all of it or (`words`) a word at a time. The app may decline a Tab it swallowed; then the suggestion is over. A click or a
 /// shortcut may stop it half way: after a piece, or after any key where it types key by key
 /// (`slowly`).
 const PHRASE: &str = "brown fox jumps over the lazy dog";
-fn outcomes(text: String, log: &[(Option<Key>, Option<String>)], slowly: bool) -> Vec<String> {
-    // The text, and how much of the suggestion stands in it as long as that is on offer.
+fn outcomes(text: String, log: &[(Option<Key>, Option<String>)], slowly: bool, words: bool) -> Vec<String> {
+    // The text, and how much of the suggestion stands in it as long as that is on offer. Words
+    // are offered for as long as the text agrees with them.
     let mut all = vec![(text, Some(0))];
     for (i, (key, ghost)) in log.iter().enumerate() {
         let stopped = log[i + 1..].iter().any(|(key, _)| !matches!(key, Some(Char(_))));
@@ -1231,11 +1704,18 @@ fn outcomes(text: String, log: &[(Option<Key>, Option<String>)], slowly: bool) -
             let rest = used.map_or("", |used| &PHRASE[used..]);
             match key {
                 Some(Char(c)) => {
+                    let one_more_space = words && *c == ' ' && text.ends_with(' ') && !rest.starts_with(' ');
                     text.push(*c);
-                    *used = used.filter(|_| rest.starts_with(*c)).map(|used| used + 1);
+                    if !one_more_space {
+                        *used = used.filter(|_| rest.starts_with(*c)).map(|used| used + 1);
+                    }
                 }
                 Some(Plain(TAB) | Ctrl(TAB)) if ghost.is_some() && !rest.is_empty() => {
-                    let end = if *key == Some(Plain(TAB)) { rest.len() } else { ghost::next_word(rest) };
+                    let end = match key {
+                        Some(Plain(TAB)) if words => word_end(rest),
+                        Some(Plain(TAB)) => rest.len(),
+                        _ => ghost::next_word(rest),
+                    };
                     taken.push((format!("{text}{}", &rest[..end]), used.map(|used| used + end)));
                     if stopped {
                         let pieces = cc_inject::pieces(&rest[..end]).into_iter().scan(0, |to, piece| {
@@ -1243,15 +1723,15 @@ fn outcomes(text: String, log: &[(Option<Key>, Option<String>)], slowly: bool) -
                             Some(*to)
                         });
                         let parts: Vec<usize> = if slowly { (1..end).collect() } else { pieces.collect() };
-                        taken.extend(parts.into_iter().map(|part| (format!("{text}{}", &rest[..part]), None)));
+                        taken.extend(parts.into_iter().map(|part| (format!("{text}{}", &rest[..part]), used.filter(|_| words).map(|used| used + part))));
                     }
-                    *used = None;
+                    *used = used.filter(|_| words);
                 }
                 Some(Plain(TAB)) if ghost.is_none() => {
                     text.push('\t');
                     *used = None;
                 }
-                _ => *used = None,
+                _ => *used = used.filter(|_| words),
             }
         }
         all.append(&mut taken);
@@ -1262,7 +1742,7 @@ fn outcomes(text: String, log: &[(Option<Key>, Option<String>)], slowly: bool) -
 /// The user types along with a suggestion, or something else, and takes it or a word of it,
 /// all of that also while the app is busy and before the ghost is on the screen. What is taken
 /// goes in where it was offered, whole and once, or not at all.
-fn a_suggestion_goes_in_where_it_was_offered(seeds: std::ops::Range<u64>) {
+fn a_suggestion_goes_in_where_it_was_offered(seeds: std::ops::Range<u64>, words: bool) {
     let (mut taken, mut swallowed) = (0, 0);
     for seed in seeds {
         let mut dice = Dice(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(seed));
@@ -1271,15 +1751,23 @@ fn a_suggestion_goes_in_where_it_was_offered(seeds: std::ops::Range<u64>) {
         if slowly {
             s.app.bursts_fail.insert("code.exe".into());
         }
+        if words {
+            // "brownx " would rightly become "brown ".
+            s.app.auto_level = None;
+        }
         for round in 0..20 {
             s.sim.screen.set(Screen::Works);
             s.types("\nthe quick ");
             s.wait(400);
             let before = s.sim.text(0);
-            s.sim.screen.set(if dice.roll(3) == 0 { Screen::Slow } else { Screen::Works });
-            s.suggests(PHRASE);
-            if dice.roll(2) == 0 {
-                s.done(PHRASE);
+            if words {
+                s.sim.knows.set("the quick brown fox jumps over the lazy dog");
+            } else {
+                s.sim.screen.set(if dice.roll(3) == 0 { Screen::Slow } else { Screen::Works });
+                s.suggests(PHRASE);
+                if dice.roll(2) == 0 {
+                    s.done(PHRASE);
+                }
             }
             s.sim.log.borrow_mut().clear();
             let mut next = 0;
@@ -1292,6 +1780,10 @@ fn a_suggestion_goes_in_where_it_was_offered(seeds: std::ops::Range<u64>) {
                 let key = match dice.roll(12) {
                     0..4 => Some(along(1)),
                     4 => Some(Char('x')),
+                    5..10 if words => {
+                        next += word_end(&PHRASE[next.min(PHRASE.len())..]);
+                        Some(Plain(TAB))
+                    }
                     5 | 6 => Some(Plain(TAB)),
                     7..10 => {
                         let rest = &PHRASE[next.min(PHRASE.len())..];
@@ -1316,7 +1808,9 @@ fn a_suggestion_goes_in_where_it_was_offered(seeds: std::ops::Range<u64>) {
                 if dice.roll(3) == 0 {
                     s.sim.paint();
                 }
-                (0..dice.roll(4)).for_each(|_| s.turn());
+                // The next word is there after a while.
+                let turns = if words && dice.roll(3) > 0 { 12 } else { 4 };
+                (0..dice.roll(turns)).for_each(|_| s.turn());
             }
             s.sim.meanwhile.borrow_mut().clear();
             s.wait(600);
@@ -1324,7 +1818,7 @@ fn a_suggestion_goes_in_where_it_was_offered(seeds: std::ops::Range<u64>) {
             s.wait(60);
             let log = s.sim.log.borrow().clone();
             let text = s.sim.text(0);
-            let possible = outcomes(before.clone(), &log, slowly);
+            let possible = outcomes(before.clone(), &log, slowly, words);
             let at = format!("seed {seed}, round {round}: {log:?}");
             assert!(possible.contains(&text), "{at}\n{text:?} is none of {possible:?}");
             let visible = Some(s.app.ghost.clone()).filter(|_| s.app.ghost_visible);
@@ -1338,35 +1832,68 @@ fn a_suggestion_goes_in_where_it_was_offered(seeds: std::ops::Range<u64>) {
 
 #[test]
 fn a_suggestion_goes_in_where_it_was_offered_1() {
-    a_suggestion_goes_in_where_it_was_offered(1..6);
+    a_suggestion_goes_in_where_it_was_offered(1..6, false);
 }
 #[test]
 fn a_suggestion_goes_in_where_it_was_offered_2() {
-    a_suggestion_goes_in_where_it_was_offered(6..11);
+    a_suggestion_goes_in_where_it_was_offered(6..11, false);
 }
 #[test]
 fn a_suggestion_goes_in_where_it_was_offered_3() {
-    a_suggestion_goes_in_where_it_was_offered(11..16);
+    a_suggestion_goes_in_where_it_was_offered(11..16, false);
 }
 #[test]
 fn a_suggestion_goes_in_where_it_was_offered_4() {
-    a_suggestion_goes_in_where_it_was_offered(16..21);
+    a_suggestion_goes_in_where_it_was_offered(16..21, false);
 }
 #[test]
 fn a_suggestion_goes_in_where_it_was_offered_5() {
-    a_suggestion_goes_in_where_it_was_offered(21..26);
+    a_suggestion_goes_in_where_it_was_offered(21..26, false);
 }
 #[test]
 fn a_suggestion_goes_in_where_it_was_offered_6() {
-    a_suggestion_goes_in_where_it_was_offered(26..31);
+    a_suggestion_goes_in_where_it_was_offered(26..31, false);
 }
 #[test]
 fn a_suggestion_goes_in_where_it_was_offered_7() {
-    a_suggestion_goes_in_where_it_was_offered(31..36);
+    a_suggestion_goes_in_where_it_was_offered(31..36, false);
 }
 #[test]
 fn a_suggestion_goes_in_where_it_was_offered_8() {
-    a_suggestion_goes_in_where_it_was_offered(36..41);
+    a_suggestion_goes_in_where_it_was_offered(36..41, false);
+}
+
+#[test]
+fn a_word_goes_in_where_it_was_offered_1() {
+    a_suggestion_goes_in_where_it_was_offered(1..6, true);
+}
+#[test]
+fn a_word_goes_in_where_it_was_offered_2() {
+    a_suggestion_goes_in_where_it_was_offered(6..11, true);
+}
+#[test]
+fn a_word_goes_in_where_it_was_offered_3() {
+    a_suggestion_goes_in_where_it_was_offered(11..16, true);
+}
+#[test]
+fn a_word_goes_in_where_it_was_offered_4() {
+    a_suggestion_goes_in_where_it_was_offered(16..21, true);
+}
+#[test]
+fn a_word_goes_in_where_it_was_offered_5() {
+    a_suggestion_goes_in_where_it_was_offered(21..26, true);
+}
+#[test]
+fn a_word_goes_in_where_it_was_offered_6() {
+    a_suggestion_goes_in_where_it_was_offered(26..31, true);
+}
+#[test]
+fn a_word_goes_in_where_it_was_offered_7() {
+    a_suggestion_goes_in_where_it_was_offered(31..36, true);
+}
+#[test]
+fn a_word_goes_in_where_it_was_offered_8() {
+    a_suggestion_goes_in_where_it_was_offered(36..41, true);
 }
 
 #[test]

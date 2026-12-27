@@ -279,7 +279,7 @@
 
   function confidenceChart(rows, floor) {
     const total = sum(rows, 'shown');
-    if (!total) return '<div class="empty">No suggestions in this period yet. Bars will show how often you take them at each confidence.</div>';
+    if (!total) return '<div class="empty">No words offered in this period yet. Bars will show how often you take them at each confidence.</div>';
     const max = Math.max(1, ...rows.map((r) => r.shown));
     const bars = rows.map((r) => {
       const h = Math.max(1.5, (r.shown / max) * 100);
@@ -287,17 +287,19 @@
       return `<div class="cb" title="${r.lo.toFixed(1)}–${r.hi.toFixed(1)}: ${r.accepted} of ${r.shown} taken"><div class="cbar" style="height:${h.toFixed(1)}%"><i style="height:${inner.toFixed(1)}%"></i></div></div>`;
     }).join('');
     const axis = rows.map((r) => `<span>${r.lo.toFixed(1)}</span>`).join('');
-    return `<div class="conf"><div class="conf-bars" role="img" aria-label="Suggestions shown and accepted by confidence">${bars}<span class="conf-marker" data-marker style="left:${(clamp(floor, 0, 1) * 100).toFixed(1)}%"></span></div>
+    return `<div class="conf"><div class="conf-bars" role="img" aria-label="Words shown and taken by confidence">${bars}<span class="conf-marker" data-marker style="left:${(clamp(floor, 0, 1) * 100).toFixed(1)}%"></span></div>
       <div class="conf-axis">${axis}</div></div>
-      <div class="legend"><span><i></i>shown</span><span><i class="a"></i>taken</span><span><span style="color:var(--warn)">- - -</span> your floor</span></div>`;
+      <div class="legend"><span><i></i>shown</span><span><i class="a"></i>taken</span><span><span style="color:var(--warn)">- - -</span> your limit</span></div>`;
   }
 
   function thresholdRow(st) {
-    const v = st && typeof st.min_confidence === 'number' ? st.min_confidence : 0;
-    return `<div class="thresh"><span>Show suggestions from confidence</span>
+    const v = st && typeof st.word_confidence === 'number' ? st.word_confidence : 0;
+    return `<div class="thresh"><span>Offer a word from confidence</span>
       <div class="ctl"><input type="range" min="0" max="1" step="0.01" value="${v}" data-input="conf" data-change="conf" aria-label="Minimum confidence">
-      <span class="val" data-conf-val>${v.toFixed(2)}</span></div></div>`;
+      <span class="val" data-conf-val>${limitText(v)}</span></div></div>`;
   }
+
+  const limitText = (v) => (v >= 1 ? 'off' : v.toFixed(2));
 
   // ---------- shared view pieces ----------
   const card = (cls, title, right, body) => `<section class="card ${cls}"><div class="hd"><b>${title}</b>${right ? `<span>${right}</span>` : ''}</div>${body}</section>`;
@@ -368,7 +370,7 @@
         <button class="sw" role="switch" aria-checked="${!!st.enabled}" aria-label="Enabled" data-act="enabled"></button></div>
       <div class="f-stats">
         <div class="f-box"><span class="n">${fmt(today.fixes_kept)}</span><span class="l">fixes kept</span></div>
-        <div class="f-box"><span class="n">${fmt(today.accepted)}</span><span class="l">sentences</span></div>
+        <div class="f-box"><span class="n">${fmt(today.accepted)}</span><span class="l">suggestions</span></div>
         <div class="f-box"><span class="n">${fmt(today.chars_saved)}</span><span class="l">chars saved</span></div></div>
       <div class="f-box f-week"><div class="t"><span>Accepted suggestions, last 7 days</span><span>${pct(sum(week, 'accepted'), sum(week, 'shown'))}%</span></div>
         <div class="bars" role="img" aria-label="Acceptance rate for each of the last 7 days">${bars}</div></div>
@@ -402,14 +404,14 @@
     return `<div class="title"><h1>Overview</h1>${rangeSeg()}</div>
       <section class="card kpi s3"><span class="l">Fixes kept</span><span class="v">${fmt(kept)}</span>
         <span class="n ${kept + undone ? 'good' : ''}">${kept + undone ? `${pct(kept, kept + undone)}% kept · ${fmt(undone)} undone` : 'no fixes yet'}</span></section>
-      <section class="card kpi s3"><span class="l">Sentences accepted</span><span class="v">${fmt(acc)}</span>
+      <section class="card kpi s3"><span class="l">Suggestions taken</span><span class="v">${fmt(acc)}</span>
         <span class="n">${shown ? `of ${fmt(shown)} shown · ${pct(acc, shown)}%` : 'none shown yet'}</span></section>
       <section class="card kpi s3"><span class="l">Characters saved</span><span class="v">${fmt(chars)}</span>
         <span class="n">${chars ? (mins >= 1 ? `about ${fmt(mins)} minute${mins === 1 ? '' : 's'} of typing` : 'under a minute of typing') : 'nothing saved yet'}</span></section>
       <section class="card kpi s3"><span class="l">Keystroke to ghost</span><span class="v">${l.total ? `${fmt(l.p50_ms)}<small>ms</small>` : '–'}</span>
         <span class="n">${l.total ? `p95 ${fmt(l.p95_ms)} ms` : 'no suggestions timed yet'}</span></section>
-      ${card('s7', 'Acceptance by confidence', 'suggestions shown at each confidence, and how many you took',
-        confidenceChart(d.confidence || [], st.min_confidence || 0) + thresholdRow(st))}
+      ${card('s7', 'Acceptance by confidence', 'words offered at each confidence, and how many you took',
+        confidenceChart(d.confidence || [], st.word_confidence || 0) + thresholdRow(st))}
       ${card('s5', 'Recent fixes', '<a href="#/dashboard/log">open log</a>',
         `${recent.length ? `<div class="recent">${recent.map((e) => `<div class="r"><span>${hhmm(e.ts)}</span><span title="${esc(appName(e.app_exe))}">${eventText(e)}</span>${outcomeCell(e.outcome)}</div>`).join('')}</div>` : '<div class="empty">Fixes will show up here as you type.</div>'}
         <div class="learned"><b>Learned</b>${learnedLines.length ? learnedLines.map((x) => `<span>${x}</span>`).join('') : '<span>Nothing yet. It learns from what you keep and undo.</span>'}</div>`)}`;
@@ -433,15 +435,15 @@
     const rangeName = RANGES.find(([v]) => v === S.range)[1].toLowerCase();
     const ctx = d.context;
     return `<div class="title"><h1>Insights<small>${rangeName} · ${fmt(m.events)} events · all local</small></h1>${rangeSeg()}</div>
-      ${card('s7', 'Acceptance over time', 'sentences accepted ÷ shown, per day',
+      ${card('s7', 'Acceptance over time', 'suggestions taken ÷ shown, per day',
         areaChart(rows, 'Acceptance rate per day') + offersLine(m))}
       ${card('s5', 'Keystroke to ghost', l.total ? `p50 ${fmt(l.p50_ms)} · p95 ${fmt(l.p95_ms)} ms` : '', histogram(l))}
-      ${card('s5', 'By app', 'fixes kept · sentences accepted', appBars(d.apps))}
+      ${card('s5', 'By app', 'fixes kept · suggestions taken', appBars(d.apps))}
       ${card('s4', 'What it learned', 'so far', `<div class="kv">
           <div><span>Autocorrect pairs learned</span><span class="mono">${fmt(ln.autocorrect_pairs)}</span></div>
           <div><span>Words added to dictionary</span><span class="mono">${fmt(ln.dictionary_words)}</span></div>
           <div><span>Rules demoted</span><span class="mono">${fmt(demoted)}</span></div>
-          <div><span>Confidence floor</span><span class="mono">${(st.min_confidence || 0).toFixed(2)}</span></div></div>
+          <div><span>Word confidence</span><span class="mono">${limitText(st.word_confidence || 0)}</span></div></div>
         <div class="chips">${pairs.join('')}${words.join('')}${total > shownChips ? `<span class="chip"><a href="#/dashboard/words">+${total - shownChips} more</a></span>` : ''}</div>`)}
       ${card('s3', 'Privacy gate', rangeName, `<div class="kv">
           <div><span>Sentences never sent</span><span class="mono">${fmt(pv.sentences_blocked)}</span></div>
@@ -455,7 +457,7 @@
       ${card('s5', 'Settings', '<a href="#/dashboard/settings">all settings</a>', `<div class="cells">
           <div class="cell"><span class="k">Model</span><span class="x">${esc(modelLabel(st))}${modelOf(st).origin ? ' · ' + esc(modelOf(st).origin) : ''}</span></div>
           <div class="cell"><span class="k">Auto-fix</span><span class="x">${esc(levelText(st.auto_fix_level))}</span></div>
-          <div class="cell"><span class="k">Confidence floor</span><span class="x">${(st.min_confidence || 0).toFixed(2)}</span></div>
+          <div class="cell"><span class="k">Word confidence</span><span class="x">${limitText(st.word_confidence || 0)}</span></div>
           <div class="cell"><span class="k">Status</span><span class="x">${esc(statusOf(st).text)}</span></div>
           <div class="cell"><span class="k">Start with Windows</span><span class="x ${st.autostart ? 'good' : ''}">${st.autostart ? 'On' : 'Off'}</span></div>
           <div class="cell"><span class="k">Profile</span><span class="x">${esc(profileName(st))}</span></div></div>`)}`;
@@ -469,24 +471,23 @@
   function contextBody(c, st) {
     if (!c) return '<div class="empty">Nothing yet. The last suggestion appears here once you type somewhere.</div>';
     const style = c.style_lines || [];
-    const floor = st && typeof st.min_confidence === 'number' ? st.min_confidence : null;
-    const gate = c.privacy_block ? 'blocked' : (floor === null ? '–' : (c.confidence >= floor ? `passed ${floor.toFixed(2)}` : `below ${floor.toFixed(2)}`));
+    const floor = st && typeof st.word_confidence === 'number' ? st.word_confidence : null;
+    const gate = c.privacy_block ? 'blocked' : (c.sentence ? 'none, you asked for it' : (floor === null ? '–' : `passed ${floor.toFixed(2)}`));
     // The prompt box is pre-wrapped, so its markup must not contain layout whitespace.
     const prompt = [
       `<span class="lab">style prefix (${style.length} of your accepted sentence${style.length === 1 ? '' : 's'})</span>`,
       style.length ? style.map((x) => esc(x)).join('\n') : '<span class="dim">none yet</span>',
-      '<span class="lab gap">typed text (last 800 chars, trailing space trimmed)</span>',
+      '<span class="lab gap">end of the text before the word</span>',
       c.prompt_tail ? esc(c.prompt_tail) : '<span class="dim">hidden or empty</span>',
       '<span class="out gap">→ ',
       c.completion ? `<em>${esc(c.completion)}</em>` : '<span class="dim">no suggestion</span>',
-      ` <span class="dim">conf ${Number(c.confidence).toFixed(2)} · ${c.tokens} token${c.tokens === 1 ? '' : 's'}${c.outcome ? ' · ' + esc(c.outcome) : ''}</span></span>`,
+      ` <span class="dim">conf ${Number(c.confidence).toFixed(2)}${c.outcome ? ' · ' + esc(c.outcome) : ''}</span></span>`,
     ].join('');
     return `<div class="ctx-grid"><div class="prompt">${prompt}</div>
       <div class="kv">
         <div><span class="muted">App</span><span>${esc(appName(c.app_exe))}</span></div>
-        <div><span class="muted">Healing</span><span>${c.heal ? `“${esc(c.heal)}”` : 'off'}</span></div>
-        <div><span class="muted">Leading space</span><span>${c.need_space ? 'added by the model' : 'not needed'}</span></div>
-        <div><span class="muted">Prompt</span><span>${Number(c.prompt_ms).toFixed(0)} ms</span></div>
+        <div><span class="muted">Offered</span><span>${c.sentence ? 'a sentence' : 'a word'}</span></div>
+        <div><span class="muted">Letters typed of it</span><span>${c.typed ? `“${esc(c.typed)}”` : 'none'}</span></div>
         <div><span class="muted">Gate</span><span>${esc(gate)}</span></div>
         <div><span class="muted">Privacy</span><span class="${c.privacy_block ? 'warn' : 'good'}">${c.privacy_block ? esc(c.privacy_block) : 'clean'}</span></div></div></div>`;
   }
@@ -512,8 +513,8 @@
       ${card('s6', 'Auto-fix', '', `<div class="seg" role="group" aria-label="Auto-fix level">${LEVELS.map(([v, l]) => `<button data-act="level" data-v="${v}" aria-pressed="${st.auto_fix_level === v}">${l}</button>`).join('')}</div>
         <span class="note">${esc(LEVEL_NOTES[st.auto_fix_level] || '')}</span>`)}
       ${card('s6', 'Model', 'runs on this computer', st.models && st.models.length ? `<div class="models">${models}</div>` : `<div class="empty">The app has not reported any models. Current: ${esc(st.model || 'none')}.</div>`)}
-      ${card('s6', 'Confidence floor', 'hide suggestions the model is unsure about',
-        `${thresholdRow(st)}<span class="note">Lower shows more suggestions, higher shows fewer. The Overview chart shows how often you take them at each level.</span>`)}
+      ${card('s6', 'Words', 'Tab takes the grey word',
+        `${thresholdRow(st)}<span class="note">At 0.70 about four of five words offered are right. Lower offers more words, higher fewer, and at the right end none. The Overview chart shows how often you take them at each level. Ctrl+Alt+Right asks for the rest of the sentence, whatever the setting.</span>`)}
       ${card('s6', 'General', '', `
         <div class="row-line"><div class="t"><span>Start with Windows</span><small>Launch CaseComplete when you sign in.</small></div>
           <button class="sw" role="switch" aria-checked="${!!st.autostart}" aria-label="Start with Windows" data-act="autostart"></button></div>
@@ -683,14 +684,14 @@
     if (!el) return;
     S.dragging = true;
     const v = Number(el.value);
-    $app.querySelectorAll('[data-conf-val]').forEach((n) => { n.textContent = v.toFixed(2); });
+    $app.querySelectorAll('[data-conf-val]').forEach((n) => { n.textContent = limitText(v); });
     $app.querySelectorAll('[data-marker]').forEach((n) => { n.style.left = `${(v * 100).toFixed(1)}%`; });
   });
   $app.addEventListener('change', async (e) => {
     const el = e.target.closest('[data-change="conf"]');
     if (!el) return;
     const v = Math.round(Number(el.value) * 100) / 100;
-    await setSettings({ min_confidence: v });
+    await setSettings({ word_confidence: v });
     S.dragging = false;
     document.activeElement && document.activeElement.blur && document.activeElement.blur();
   });
