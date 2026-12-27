@@ -2054,7 +2054,9 @@ fn a_sentence_needs_no_word_to_begin_with() {
     // What is typed, what the model expects next, what it is then sent, what it writes, and
     // what is on show.
     type Case = (&'static str, &'static [(&'static str, f32)], &'static str, &'static [&'static str], Option<&'static str>);
-    let cases: [Case; 12] = [
+    let cases: [Case; 14] = [
+        ("Hi Anna,", &[], "Hi Anna,", &["  Thank", " you"], Some(" Thank you")),
+        ("Hi Anna", &[], "Hi Anna", &[", thank", " you"], Some(", thank you")),
         ("Hi Anna,", &[], "Hi Anna,", &[" \nThank", " you"], Some(" Thank you")),
         ("Hi Anna,", &[], "Hi Anna,", &["\n", "Thank", " you"], Some(" Thank you")),
         ("so ", &[(" 1", 0.9)], "so", &[" ", "it", " is"], Some("it is")),

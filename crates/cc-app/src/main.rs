@@ -2236,13 +2236,13 @@ impl App {
         let (mut line, over) = offer::first_line(after.unwrap_or(&text));
         if !begun && !line.trim().is_empty() {
             // The first word. What the model wrote before it are spaces.
-            let apart = self.new_line || !self.offer.text.is_empty() || !line.starts_with(char::is_alphanumeric);
-            if self.space_typed && !apart {
+            let apart = self.new_line || !self.offer.text.is_empty() || line.starts_with(char::is_whitespace);
+            if self.space_typed && !apart && line.starts_with(char::is_alphanumeric) {
                 // It goes on with the word before the space, and that one is over.
                 self.cancel_ghost();
                 return;
             }
-            if self.space_typed || self.new_line {
+            if self.space_typed || apart {
                 let gap = if self.shadow.text().ends_with(char::is_whitespace) { "" } else { " " };
                 line = format!("{gap}{}", line.trim_start());
                 self.offer.text.clear();
