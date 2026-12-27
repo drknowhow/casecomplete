@@ -1,22 +1,22 @@
 # Changelog
 
-## 0.1.6 (unreleased)
+## 0.1.6 (2026-12-27)
 
-- When Windows silently stops telling the app about your keys, which it does to a program that once answered too slowly, the app notices within about two seconds of typing and reconnects. Until now fixes and suggestions stayed off until a restart
+- When Windows silently stops telling the app about your keys, which it does to a program that once answered too slowly, the app notices while you type, usually within about two seconds, and reconnects. If that fails, it tries again with longer pauses. Until now fixes and suggestions stayed off until a restart
 - Ctrl+Alt+Z goes to the program you are in when there is no fix to undo, and also while CaseComplete is paused. On keyboard layouts where AltGr+Z types a letter, such as Polish, it types that letter
-- A grey suggestion goes away when you turn the mouse wheel or when another program presses keys, instead of staying over other text. Text that a program puts into the field without key presses still goes unnoticed until your next key
-- After another program has pressed keys in your field, the field is read again at once, not only after your next key
-- A fix, its undo and a suggestion go only into the field they were made for, also when a web page has moved the cursor to another field of the same window by itself
+- A grey suggestion goes away when you turn the mouse wheel or when another program presses keys, instead of staying over other text. Text that a program puts into the field without key presses can still go unnoticed until your next key
+- After another program has pressed keys in your field, the field is read again shortly afterwards, where its text can be read, not only after your next key
+- Right before a fix, its undo or a suggestion goes in, the app checks that the field it was made for still has the focus. A web page can move the cursor to another field of the same window by itself
 - Keys you type while a fix or a suggestion goes in stay in order with a click, a caret key, a shortcut or a Tab that follows at once, and go where you typed them. If another window comes to the front by itself in that moment, they are dropped instead of typed there
-- A click, a shortcut or Shift that comes while a fix goes in no longer lands in the middle of it: the fix is finished first. The rest of it, Backspaces included, could end up in the place you clicked
-- A click or a shortcut right after Tab stops a long suggestion after the next word or two, for the same reason. The same goes for a long replacement from your own list. In Notepad, where keys go in one by one, a click or a shortcut still stops a fix or a suggestion at once, which can leave a word cut short
+- A click, a shortcut or Shift that comes while a fix goes in no longer lands in the middle of it: unless the fix is very long, all of it goes in first. The rest of it, Backspaces included, could end up in the place you clicked
+- A click or a shortcut right after Tab stops a long suggestion after the few words that are just going in, for the same reason. The same goes for a long replacement from your own list. In Notepad, and in apps where a fix was read back wrong, keys go in one by one. There a click or a shortcut still stops a fix or a suggestion at once, which can leave a word cut short
 - Shift or Ctrl pressed while a suggestion goes in no longer turns the words after it into capitals or shortcuts
-- If the app gets stuck while it holds your keys during a fix, they are typed after about a second, in order and once
+- If the app gets stuck before or after a fix while it holds your keys, they are typed after about a second, in order and once, as long as the same window is in front. If it gets stuck while a fix is going in, they wait for it
 - Pressing Backspace twice at once after a fix undoes it and then deletes a character. The second press used to be lost
 - Tab takes only the part of a suggestion that is on the screen, and is an ordinary Tab as long as nothing is
 - Letters that another program uses to steer the pointer while Caps Lock is held are not taken for typed text, if that program holds a mutex named `Local\CapsLockPointerKeys`
 - A suggestion counts as shown only once it is on the screen, and one you take while it is still being written now counts as taken. The time from key to suggestion is measured up to the moment it appears
-- What became of suggestions is counted apart: taken, typed by you, taken and deleted again, ignored, and unknown. Only the words you took count as characters saved. Numbers from before this version stay as they were counted then
+- What became of suggestions is counted apart: taken, typed by you, taken and deleted again, ignored, and unknown. Of the suggestions, only words that you took and did not delete again within ten seconds count as characters saved. Suggestions from before this version keep the outcome they were given then
 - The tray counts only fixes known to have stayed as kept
 - The main loop is now tested as a whole, with simulated typing, windows and clock
 
