@@ -229,15 +229,15 @@ pub fn paste_text<G>(text: &str, go_on: impl Fn() -> Option<G>) -> anyhow::Resul
     clipboard::set_text(text)?;
     let turn = go_on();
     let go = turn.is_some();
-    if go {
-        press(VK_V.0, true, false, false)?;
-        drop(turn);
+    let pressed = if go { press(VK_V.0, true, false, false) } else { Ok(()) };
+    drop(turn);
+    if go && pressed.is_ok() {
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
     if let Some(prev) = previous {
         let _ = clipboard::set_text(&prev);
     }
-    Ok(go)
+    pressed.map(|()| go)
 }
 
 mod clipboard {

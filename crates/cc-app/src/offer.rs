@@ -1,5 +1,7 @@
-//! What became of one suggestion, for the counts. A suggestion counts from the moment it is on
-//! the screen, and it is counted once, when nothing of it is left there.
+//! What became of one suggestion, for the counts. A suggestion counts when it was on the screen
+//! before the app took it away, and it is counted once, when nothing of it is left there. One
+//! that gets painted while its removal is already on the way is gone within a frame and does
+//! not count.
 
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -26,10 +28,12 @@ pub struct Offer {
     /// All of it as far as the model has written it. Places in it are counted in characters.
     pub text: String,
     pub confidence: f32,
-    /// From the last key to the first time it was on the screen. None while it never was.
+    /// The key before the question to the model.
+    pub asked: Option<Instant>,
+    /// From that key to the first time it was on the screen. None while it never was.
     seen_after: Option<Duration>,
-    /// It has been on the screen up to here.
-    seen: usize,
+    /// Its pictures that were on the screen: the number, and how far into the text it went.
+    pictures: Vec<(u64, usize)>,
     /// The user typed or took it up to here.
     used: usize,
     /// What was taken with Tab or Ctrl+Tab, and when last.
@@ -52,15 +56,18 @@ pub struct Ended {
 }
 
 impl Offer {
-    /// It is on the screen up to character `end`, `after` the last key.
-    pub fn seen(&mut self, end: usize, after: Duration) {
-        self.seen = self.seen.max(end);
-        self.seen_after.get_or_insert(after);
+    /// Picture `number`, which goes up to character `end`, was on the screen from `at` on.
+    pub fn seen(&mut self, number: u64, end: usize, at: Instant) {
+        self.pictures.push((number, end));
+        let asked = self.asked.unwrap_or(at);
+        self.seen_after.get_or_insert(at.saturating_duration_since(asked));
     }
 
-    /// How many characters the user sees that they have not typed or taken yet.
-    pub fn in_view(&self) -> usize {
-        self.seen.saturating_sub(self.used)
+    /// How many characters picture `number` shows that the user has not typed or taken yet. 0
+    /// when it was a picture of another suggestion.
+    pub fn in_view(&self, number: u64) -> usize {
+        let end = self.pictures.iter().find(|(n, _)| *n == number).map_or(0, |(_, end)| *end);
+        end.saturating_sub(self.used)
     }
 
     /// The user typed its next character.
@@ -89,7 +96,8 @@ impl Offer {
     /// None when it was never on the screen: then it was no suggestion to the user.
     pub fn end(self, why: Gone) -> Option<Ended> {
         let latency_ms = self.seen_after?.as_millis() as u32;
-        let seen: String = self.text.chars().take(self.seen).collect();
+        let end = self.pictures.iter().map(|(_, end)| *end).max().unwrap_or(0);
+        let seen: String = self.text.chars().take(end).collect();
         let first_word = seen[..ghost::next_word(&seen)].trim_end().chars().count();
         let outcome = if !self.taken.is_empty() {
             Outcome::Accepted
@@ -130,8 +138,9 @@ mod tests {
     use super::*;
 
     fn drawn(text: &str) -> Offer {
-        let mut offer = Offer { text: text.into(), confidence: 0.5, ..Offer::default() };
-        offer.seen(text.chars().count(), Duration::from_millis(140));
+        let now = Instant::now();
+        let mut offer = Offer { text: text.into(), confidence: 0.5, asked: Some(now), ..Offer::default() };
+        offer.seen(1, text.chars().count(), now + Duration::from_millis(140));
         offer
     }
 
@@ -146,13 +155,15 @@ mod tests {
 
     #[test]
     fn only_what_was_on_the_screen_counts() {
-        let mut offer = Offer { text: "brown fox".into(), ..Offer::default() };
-        offer.seen(5, Duration::from_millis(140));
+        let now = Instant::now();
+        let mut offer = Offer { text: "brown fox".into(), asked: Some(now), ..Offer::default() };
+        offer.seen(3, 5, now + Duration::from_millis(140));
+        offer.seen(4, 9, now + Duration::from_millis(180));
         offer.typed_along();
         offer.text.push_str(" jumps");
-        assert_eq!(offer.in_view(), 4);
+        assert_eq!((offer.in_view(3), offer.in_view(4), offer.in_view(2)), (4, 8, 0));
         let ended = offer.end(Gone::PassedOver).unwrap();
-        assert_eq!((ended.text.as_str(), ended.latency_ms, ended.taken), ("brown", 140, None));
+        assert_eq!((ended.text.as_str(), ended.latency_ms, ended.taken), ("brown fox", 140, None));
     }
 
     #[test]

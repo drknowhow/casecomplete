@@ -5,7 +5,7 @@
 //! Contract (see docs/PLAN.md §2):
 //! - The hook callback ONLY classifies the key, consults [`SwallowState`], and sends a
 //!   [`HookEvent`] on the channel. It never blocks, never touches UIA/HTTP/overlay.
-//! - Swallowing: Tab / Ctrl+Tab / Esc are swallowed only while `ghost_visible` is true.
+//! - Swallowing: Tab / Ctrl+Tab / Esc are swallowed only while Tab is armed ([`SwallowState::arm_tab`]).
 //!   Left / Backspace are swallowed only while `now_ms < revert_until_ms` (then reported as
 //!   `RevertRequested`). Ctrl+Alt+Z is swallowed and reported as `RevertRequested` while there
 //!   is a fix to undo, unless the keyboard layout types a letter with it.
@@ -52,7 +52,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, PeekMessageW,
     PostThreadMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, HHOOK,
-    KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWS_HOOK_ID, WM_KEYDOWN,
+    KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, PM_NOREMOVE, PM_QS_SENDMESSAGE, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWS_HOOK_ID, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
     WM_SYSKEYDOWN, WM_TIMER, WM_USER,
 };
@@ -61,6 +61,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const LOOK_EVERY_MS: u32 = 250;
 /// Keys are held for at most this long after the orchestrator last showed that it goes on.
 const HOLD_MS: u64 = 1000;
+/// A key or click waits this long at most for the key that the orchestrator is sending.
+const TURN_WAIT_MS: u64 = 100;
 /// Without a key event for this long the release of Caps Lock may have been missed.
 const CAPS_SILENT_MS: u64 = 20_000;
 
@@ -70,8 +72,10 @@ pub enum HookEvent {
     Char(char),
     Backspace,
     Enter,
-    Tab,
-    CtrlTab,
+    /// With the number that Tab was armed with when it was pressed ([`SwallowState::arm_tab`]),
+    /// 0 when it went to the app.
+    Tab(u64),
+    CtrlTab(u64),
     Esc,
     Left,
     Right,
@@ -100,7 +104,10 @@ pub enum HookEvent {
 /// Shared with the hook thread; the orchestrator flips these.
 #[derive(Debug, Default)]
 pub struct SwallowState {
-    pub ghost_visible: AtomicBool,
+    /// The picture of a ghost that Tab takes and Esc puts away, 0 for none.
+    ghost: AtomicU64,
+    /// Turns of the wheel so far.
+    wheels: AtomicU64,
     /// Milliseconds since process start; Left/Backspace revert until then. The hook clears
     /// it on the next key, which makes the fix no longer the last thing typed.
     revert_until_ms: AtomicU64,
@@ -110,9 +117,10 @@ pub struct SwallowState {
     /// bring other windows to the front with no key or click, and keys there are not ours.
     window: AtomicIsize,
     /// Bit 0: capture is on, so text keys are swallowed and reported as `Captured` and
-    /// cannot interleave with an injection in progress. Above it 31 bits that count the
-    /// captured characters, and 32 that count the keys and clicks that reached the app. One
-    /// word, so that a key cannot cross the start or the end of a capture.
+    /// cannot interleave with an injection in progress. Bit 1: it is on for an undo that the
+    /// orchestrator has not begun yet. Above them 30 bits that count the captured characters,
+    /// and 32 that count the keys and clicks that reached the app. One word, so that a key
+    /// cannot cross the start or the end of a capture.
     gate: AtomicU64,
     /// Held by the thread that types, see [`Turn`].
     hands: Mutex<()>,
@@ -123,7 +131,8 @@ pub struct SwallowState {
 }
 
 const CAPTURING: u64 = 1;
-const ONE_CAPTURED: u64 = 1 << 1;
+const UNDO_ASKED: u64 = 1 << 1;
+const ONE_CAPTURED: u64 = 1 << 2;
 const ONE_PASSED: u64 = 1 << 32;
 
 fn captured_in(gate: u64) -> u64 {
@@ -151,8 +160,20 @@ enum Taken {
 }
 
 impl SwallowState {
-    pub fn set_ghost_visible(&self, v: bool) {
-        self.ghost_visible.store(v, Ordering::SeqCst);
+    /// Tab takes, and Esc puts away, what picture `number` shows. Not when something has
+    /// happened since the event `passed` and the wheel turn `wheels` that would take the
+    /// picture away.
+    pub fn arm_tab(&self, number: u64, passed: u64, wheels: u64) -> bool {
+        self.ghost.store(number, Ordering::SeqCst);
+        // Afterwards, since the hook counts first and disarms then.
+        let current = self.passed() == passed && self.wheels.load(Ordering::SeqCst) == wheels;
+        if !current {
+            self.disarm_tab();
+        }
+        current
+    }
+    pub fn disarm_tab(&self) {
+        self.ghost.store(0, Ordering::SeqCst);
     }
     /// There is a fix to undo: with Left or Backspace until `until_ms`, with Ctrl+Alt+Z until
     /// the next key.
@@ -205,15 +226,22 @@ impl SwallowState {
     }
     /// Turns capture off if the captured character numbered `replayed` is the last one.
     /// False means a key was captured after it, which has to be replayed first: the next key
-    /// goes straight to the app and would overtake it.
+    /// goes straight to the app and would overtake it. Or an undo was asked for, which the
+    /// capture goes on for.
     pub fn end_capture(&self, replayed: u64) -> bool {
+        let over = |g| captured_in(g) == replayed && g & UNDO_ASKED == 0;
         self.gate
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |g| (captured_in(g) == replayed).then_some(g & !CAPTURING))
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |g| over(g).then_some(g & !CAPTURING))
             .is_ok()
+    }
+    /// The orchestrator begins with the undo, or finds that there is none. From here on it ends
+    /// the capture as usual.
+    pub fn take_undo(&self) {
+        self.gate.fetch_and(!UNDO_ASKED, Ordering::SeqCst);
     }
     /// Turns capture off in any case, and returns the number of the last captured character.
     pub fn give_up_capture(&self) -> u64 {
-        captured_in(self.gate.fetch_and(!CAPTURING, Ordering::SeqCst))
+        captured_in(self.gate.fetch_and(!(CAPTURING | UNDO_ASKED), Ordering::SeqCst))
     }
     /// Ends the capture from the hook thread. Returns the number of the last captured
     /// character that was typed again; those after it are now the caller's.
@@ -227,7 +255,7 @@ impl SwallowState {
     fn hold_for_undo(&self) {
         self.withdraw_undo();
         self.keep_hold();
-        self.gate.fetch_or(CAPTURING, Ordering::SeqCst);
+        self.gate.fetch_or(CAPTURING | UNDO_ASKED, Ordering::SeqCst);
     }
     pub fn capturing(&self) -> bool {
         self.gate.load(Ordering::SeqCst) & CAPTURING != 0
@@ -287,14 +315,15 @@ impl Drop for HookHandle {
     }
 }
 
-/// Install the hook on a new thread. Events arrive on `tx`. `type_keys` types held keys again
+/// Install the hook on a new thread. Events arrive on `tx`. `type_keys` types held keys again,
+/// as long as the window it is given is in front
 /// ('\u{8}' is Backspace, '\n' is Enter) when the orchestrator is stuck, or when something else
 /// is about to overtake them. It is called on the hook thread, also from inside a hook, so it
 /// has to be done well within the 300 ms after which Windows goes on without the hook.
 pub fn start(
     tx: crossbeam_channel::Sender<Stamped>,
     swallow: Arc<SwallowState>,
-    type_keys: impl Fn(&str) + Send + 'static,
+    type_keys: impl Fn(&str, isize) + Send + 'static,
 ) -> anyhow::Result<HookHandle> {
     // Pin the shared clock origin before the first key can arrive.
     let _ = now_ms();
@@ -302,7 +331,7 @@ pub fn start(
     let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
     let join = std::thread::Builder::new()
         .name("cc-hook".into())
-        .spawn(move || hook_thread(|| Router::new(tx, swallow, type_keys), ready_tx))
+        .spawn(move || hook_thread(|| Router::new(tx, swallow, type_keys, answer_the_hook), ready_tx))
         .context("failed to spawn cc-hook thread")?;
 
     match ready_rx.recv() {
@@ -425,7 +454,7 @@ mod vk {
 /// - Left / Backspace: inside the revert window they are swallowed and reported as
 ///   `RevertRequested`; otherwise plain `Left` / `Backspace`, passed through.
 /// - Ctrl+Z alone: `AppUndo`, passed through.
-fn decide(p: &Press, ghost_visible: bool, in_revert_window: bool, undo: bool) -> (HookEvent, bool) {
+fn decide(p: &Press, ghost: u64, in_revert_window: bool, undo: bool) -> (HookEvent, bool) {
     use HookEvent as E;
 
     let &Press { vk, ctrl, alt, .. } = p;
@@ -437,7 +466,7 @@ fn decide(p: &Press, ghost_visible: bool, in_revert_window: bool, undo: bool) ->
     }
     if ctrl {
         return match vk {
-            vk::TAB => (E::CtrlTab, ghost_visible),
+            vk::TAB => (E::CtrlTab(ghost), ghost != 0),
             vk::BACK | vk::LEFT | vk::RIGHT | vk::HOME | vk::END | vk::UP | vk::DOWN
             | vk::PRIOR | vk::NEXT => (E::Nav, false),
             vk::Z if !p.shift && !p.win => (E::AppUndo, false),
@@ -451,8 +480,8 @@ fn decide(p: &Press, ghost_visible: bool, in_revert_window: bool, undo: bool) ->
         vk::LEFT => (E::Left, false),
         vk::RIGHT => (E::Right, false),
         vk::RETURN => (E::Enter, false),
-        vk::TAB => (E::Tab, ghost_visible),
-        vk::ESCAPE => (E::Esc, ghost_visible),
+        vk::TAB => (E::Tab(ghost), ghost != 0),
+        vk::ESCAPE => (E::Esc, ghost != 0),
         vk::HOME | vk::END | vk::UP | vk::DOWN | vk::PRIOR | vk::NEXT => (E::Nav, false),
         _ => (E::Other(vk), false),
     }
@@ -533,7 +562,9 @@ struct Held {
 pub struct Router {
     tx: crossbeam_channel::Sender<Stamped>,
     swallow: Arc<SwallowState>,
-    type_keys: Box<dyn Fn(&str)>,
+    type_keys: Box<dyn Fn(&str, isize)>,
+    /// Lets the orchestrator go on with the key it is sending, see `wait_for_turn`.
+    let_go_on: fn(),
     /// The left and the right Ctrl are held, as the keyboard says. Windows' own key state
     /// also follows what cc-inject sends.
     ctrl_held: [Cell<bool>; 2],
@@ -545,16 +576,19 @@ pub struct Router {
 }
 
 impl Router {
-    /// `type_keys`: see [`start`].
+    /// `type_keys`: see [`start`]. `let_go_on` is called again and again while the hook waits
+    /// for a key of the orchestrator to go in.
     pub fn new(
         tx: crossbeam_channel::Sender<Stamped>,
         swallow: Arc<SwallowState>,
-        type_keys: impl Fn(&str) + 'static,
+        type_keys: impl Fn(&str, isize) + 'static,
+        let_go_on: fn(),
     ) -> Router {
         Router {
             tx,
             swallow,
             type_keys: Box::new(type_keys),
+            let_go_on,
             ctrl_held: Default::default(),
             caps: Cell::new(Caps::Up),
             undo_down: Cell::new(false),
@@ -589,7 +623,7 @@ impl Router {
         }
         // The window first: the app turns these off before it names another window.
         let here = state.is_for(p.window);
-        let ghost = here && state.ghost_visible.load(Ordering::SeqCst);
+        let ghost = if here { state.ghost.load(Ordering::SeqCst) } else { 0 };
         let in_revert = here && p.now < state.revert_until_ms.load(Ordering::SeqCst);
         let undo = here && state.undo.load(Ordering::SeqCst);
         // Text keys (`decide` says Other), and Ctrl+Alt+Z in any case: Windows reports AltGr
@@ -658,15 +692,33 @@ impl Router {
     }
 
     /// Something is about to pass that moves the caret or the focus, or that keys must not come
-    /// after. Types the keys that are held, so that they still go where they were typed.
+    /// after. Lets the key that is just going in arrive, and types those that are held, so that
+    /// they still go where they were typed.
     fn let_held_keys_go_first(&self, window: isize) {
+        if !self.swallow.capturing() {
+            return;
+        }
+        let Some(turn) = self.wait_for_turn() else {
+            log::warn!("cc-hook: a key or click passes ahead of held keys, the app is stuck typing");
+            return;
+        };
         let typed = self.swallow.typed.load(Ordering::SeqCst);
         if self.held.borrow().iter().any(|k| k.number > typed) {
-            // When the orchestrator types this very moment there is no waiting for it: it
-            // needs this thread to answer the hook for its keys.
-            if let Some(turn) = self.swallow.try_turn() {
-                self.type_held_keys(&turn, window);
+            self.type_held_keys(&turn, window);
+        }
+    }
+
+    /// The turn to type, on the hook thread and with an event waiting. The orchestrator's turn
+    /// lasts as long as it takes to send one key or one edit, for which this thread has to
+    /// answer the hook; `let_go_on` does that. None when it takes too long.
+    fn wait_for_turn(&self) -> Option<Turn<'_>> {
+        let until = Instant::now() + std::time::Duration::from_millis(TURN_WAIT_MS);
+        loop {
+            let turn = self.swallow.try_turn();
+            if turn.is_some() || Instant::now() >= until {
+                return turn;
             }
+            (self.let_go_on)();
         }
     }
 
@@ -674,7 +726,21 @@ impl Router {
     /// many, None when it is not stuck.
     pub fn free_stuck_keys(&self, now: u64, window: isize) -> Option<usize> {
         let state = &self.swallow;
-        let turn = state.try_turn()?;
+        let deadline = state.hold_until_ms.load(Ordering::SeqCst);
+        if !state.capturing() || now <= deadline {
+            return None;
+        }
+        let Some(turn) = state.try_turn() else {
+            // Stuck in the middle of sending a key. Nothing can be typed again as long as that
+            // is so, but the keyboard must not stay dead.
+            if now > deadline + 3 * HOLD_MS {
+                state.give_up_capture();
+                self.unseen();
+                log::warn!("cc-hook: the app is stuck typing; keys are no longer held");
+            }
+            return None;
+        };
+        // Once more: it may have gone on before this turn.
         let stuck = state.capturing() && now > state.hold_until_ms.load(Ordering::SeqCst);
         stuck.then(|| self.type_held_keys(&turn, window))
     }
@@ -690,7 +756,7 @@ impl Router {
             log::warn!("cc-hook: {} held keys dropped, their window is no longer in front", elsewhere.len());
         }
         if !here.is_empty() {
-            (self.type_keys)(&here.iter().map(|k| k.c).collect::<String>());
+            (self.type_keys)(&here.iter().map(|k| k.c).collect::<String>(), window);
         }
         here.len()
     }
@@ -705,22 +771,25 @@ impl Router {
     /// `window`: the one in front before the click does anything.
     pub fn click(&self, window: isize) {
         self.let_held_keys_go_first(window);
-        self.swallow.set_ghost_visible(false);
+        let seq = self.swallow.pass();
+        self.swallow.disarm_tab();
         self.swallow.withdraw_undo();
-        self.send(self.swallow.pass(), HookEvent::Click);
+        self.send(seq, HookEvent::Click);
     }
 
     pub fn wheel(&self) {
         // At once: a Tab that comes before the orchestrator knows is the app's.
-        self.swallow.set_ghost_visible(false);
+        self.swallow.wheels.fetch_add(1, Ordering::SeqCst);
+        self.swallow.disarm_tab();
         self.send(self.swallow.passed(), HookEvent::Wheel);
     }
 
     /// Input went to the app that cannot be followed.
     fn unseen(&self) {
-        self.swallow.set_ghost_visible(false);
+        let seq = self.swallow.pass();
+        self.swallow.disarm_tab();
         self.swallow.withdraw_undo();
-        self.send(self.swallow.pass(), HookEvent::Unseen);
+        self.send(seq, HookEvent::Unseen);
     }
 
     /// Any key event of the user, down or up, before [`Router::press`].
@@ -897,6 +966,15 @@ impl Hooks {
 
 fn with_router<T>(f: impl FnOnce(&Router) -> T) -> Option<T> {
     CTX.with(|cell| cell.try_borrow().ok()?.as_ref().map(f))
+}
+
+/// Answers the hook for the keys that another thread is sending, from inside a call of the hook.
+/// No event of the user comes in meanwhile: Windows waits for this call.
+fn answer_the_hook() {
+    let mut msg = MSG::default();
+    // SAFETY: plain Win32 call; it runs the hook procedures and leaves the queue as it is.
+    let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE) };
+    std::thread::sleep(std::time::Duration::from_micros(200));
 }
 
 fn front_window() -> isize {
@@ -1156,20 +1234,20 @@ mod tests {
     // ---- decide ----
 
     fn d(vk: u32, ctrl: bool, alt: bool, ghost: bool, revert: bool) -> (Option<E>, bool) {
-        let (event, swallow) = decide(&Press { vk, ctrl, alt, ..press(vk, 0) }, ghost, revert, true);
+        let (event, swallow) = decide(&Press { vk, ctrl, alt, ..press(vk, 0) }, u64::from(ghost), revert, true);
         (Some(event), swallow)
     }
 
     #[test]
     fn tab_swallowed_only_when_ghost_visible() {
-        assert_eq!(d(vk::TAB, false, false, true, false), (Some(E::Tab), true));
-        assert_eq!(d(vk::TAB, false, false, false, false), (Some(E::Tab), false));
+        assert_eq!(d(vk::TAB, false, false, true, false), (Some(E::Tab(1)), true));
+        assert_eq!(d(vk::TAB, false, false, false, false), (Some(E::Tab(0)), false));
     }
 
     #[test]
     fn ctrl_tab_swallowed_only_when_ghost_visible() {
-        assert_eq!(d(vk::TAB, true, false, true, false), (Some(E::CtrlTab), true));
-        assert_eq!(d(vk::TAB, true, false, false, false), (Some(E::CtrlTab), false));
+        assert_eq!(d(vk::TAB, true, false, true, false), (Some(E::CtrlTab(1)), true));
+        assert_eq!(d(vk::TAB, true, false, false, false), (Some(E::CtrlTab(0)), false));
     }
 
     #[test]
@@ -1190,19 +1268,20 @@ mod tests {
     fn ghost_does_not_swallow_left_or_backspace_and_revert_does_not_swallow_tab() {
         assert_eq!(d(vk::LEFT, false, false, true, false), (Some(E::Left), false));
         assert_eq!(d(vk::BACK, false, false, true, false), (Some(E::Backspace), false));
-        assert_eq!(d(vk::TAB, false, false, false, true), (Some(E::Tab), false));
+        assert_eq!(d(vk::TAB, false, false, false, true), (Some(E::Tab(0)), false));
         assert_eq!(d(vk::ESCAPE, false, false, false, true), (Some(E::Esc), false));
     }
 
     #[test]
     fn ghost_and_revert_together() {
-        assert_eq!(d(vk::TAB, false, false, true, true), (Some(E::Tab), true));
+        assert_eq!(d(vk::TAB, false, false, true, true), (Some(E::Tab(1)), true));
         assert_eq!(d(vk::LEFT, false, false, true, true), (Some(E::RevertRequested), true));
     }
 
     #[test]
     fn ctrl_alt_z_undoes_only_when_there_is_something_to_undo() {
         for (ghost, revert) in [(false, false), (false, true), (true, false), (true, true)] {
+            let ghost = u64::from(ghost);
             assert_eq!(decide(&altgr(vk::Z), ghost, revert, true), (E::RevertRequested, true));
             assert_eq!(decide(&altgr(vk::Z), ghost, revert, false), (E::Other(vk::Z), false));
         }
@@ -1213,7 +1292,7 @@ mod tests {
         assert_eq!(d(vk::Z, true, false, false, false), (Some(E::AppUndo), false));
         let ctrl_z = Press { ctrl: true, ..press(vk::Z, 0) };
         for other in [Press { shift: true, ..ctrl_z }, Press { win: true, ..ctrl_z }] {
-            assert_eq!(decide(&other, false, false, false), (E::Other(vk::Z), false), "{other:?}");
+            assert_eq!(decide(&other, 0, false, false), (E::Other(vk::Z), false), "{other:?}");
         }
         assert_eq!(d(vk::Z, false, true, false, false), (Some(E::Other(vk::Z)), false));
         assert_eq!(d(vk::Z, false, false, false, false), (Some(E::Other(vk::Z)), false));
@@ -1381,7 +1460,7 @@ mod tests {
     fn install_ctx() -> (crossbeam_channel::Receiver<Stamped>, Arc<SwallowState>) {
         let (tx, rx) = crossbeam_channel::bounded(16);
         let swallow = Arc::new(SwallowState::default());
-        CTX.with(|c| *c.borrow_mut() = Some(Router::new(tx, swallow.clone(), |_| {})));
+        CTX.with(|c| *c.borrow_mut() = Some(Router::new(tx, swallow.clone(), |_, _| {}, std::thread::yield_now)));
         (rx, swallow)
     }
 
@@ -1423,12 +1502,12 @@ mod tests {
         let (rx, swallow) = install_ctx();
         let k = kb(vk::TAB, 0, 0);
         assert!(!feed(WM_KEYDOWN, &k));
-        assert_eq!(rx.try_recv(), Ok((1, E::Tab)), "a Tab that reaches the app is counted");
-        swallow.set_ghost_visible(true);
+        assert_eq!(rx.try_recv(), Ok((1, E::Tab(0))), "a Tab that reaches the app is counted");
+        assert!(swallow.arm_tab(7, 1, 0));
         assert!(feed(WM_KEYDOWN, &k));
-        assert_eq!(rx.try_recv(), Ok((1, E::Tab)));
+        assert_eq!(rx.try_recv(), Ok((1, E::Tab(7))));
         assert!(feed(WM_SYSKEYDOWN, &k));
-        assert_eq!(rx.try_recv(), Ok((1, E::Tab)));
+        assert_eq!(rx.try_recv(), Ok((1, E::Tab(7))));
     }
 
     #[test]
@@ -1441,6 +1520,7 @@ mod tests {
             assert!(feed(WM_KEYDOWN, key));
             assert_eq!(rx.try_recv(), Ok((0, E::RevertRequested)));
             assert!(swallow.capturing(), "what comes next has to wait for the undo");
+            swallow.take_undo();
             assert!(swallow.end_capture(0));
         }
         assert!(!feed(WM_KEYDOWN, &left));
@@ -1453,8 +1533,8 @@ mod tests {
     fn proc_keys_in_another_window_are_let_through() {
         let (rx, swallow) = install_ctx();
         swallow.set_window(-1); // no window has this handle, so another one is in front
-        swallow.set_ghost_visible(true);
-        for (n, (key, event)) in [(vk::TAB, E::Tab), (vk::ESCAPE, E::Esc), (vk::BACK, E::Backspace), (vk::LEFT, E::Left)].into_iter().enumerate() {
+        assert!(swallow.arm_tab(1, 0, 0));
+        for (n, (key, event)) in [(vk::TAB, E::Tab(0)), (vk::ESCAPE, E::Esc), (vk::BACK, E::Backspace), (vk::LEFT, E::Left)].into_iter().enumerate() {
             swallow.offer_undo(now_ms() + 60_000);
             assert!(!feed(WM_KEYDOWN, &kb(key, 0, 0)));
             assert_eq!(rx.try_recv(), Ok((n as u64 + 1, event)));
@@ -1600,7 +1680,7 @@ mod tests {
     #[test]
     fn proc_ignores_injected_own_tag_and_key_up() {
         let (rx, swallow) = install_ctx();
-        swallow.set_ghost_visible(true);
+        assert!(swallow.arm_tab(1, 0, 0));
         let injected = kb(vk::TAB, LLKHF_INJECTED.0, 0);
         assert!(!feed(WM_KEYDOWN, &injected));
         assert_eq!(rx.try_recv(), Ok((1, E::Unseen)), "another program's key still reaches the app");
@@ -1617,7 +1697,7 @@ mod tests {
     fn proc_full_channel_drops_instead_of_blocking() {
         let (tx, rx) = crossbeam_channel::bounded(1);
         let swallow = Arc::new(SwallowState::default());
-        CTX.with(|c| *c.borrow_mut() = Some(Router::new(tx, swallow.clone(), |_| {})));
+        CTX.with(|c| *c.borrow_mut() = Some(Router::new(tx, swallow.clone(), |_, _| {}, std::thread::yield_now)));
         let k = kb(vk::RETURN, 0, 0);
         for _ in 0..5 {
             assert!(!feed(WM_KEYDOWN, &k));
@@ -1637,7 +1717,7 @@ mod tests {
     #[test]
     fn proc_negative_code_passes_through() {
         let (rx, swallow) = install_ctx();
-        swallow.set_ghost_visible(true);
+        assert!(swallow.arm_tab(1, 0, 0));
         let k = kb(vk::TAB, 0, 0);
         let r = unsafe { hook_proc(-1, WPARAM(WM_KEYDOWN as usize), LPARAM(&k as *const _ as isize)) };
         assert_ne!(r.0, 1);
@@ -1662,10 +1742,11 @@ mod tests {
         let swallow = Arc::new(SwallowState::default());
         swallow.set_window(HERE);
         let typed = std::rc::Rc::new(RefCell::new(String::new()));
-        let router = Router::new(tx, swallow.clone(), {
+        let type_keys = {
             let typed = typed.clone();
-            move |keys| typed.borrow_mut().push_str(keys)
-        });
+            move |keys: &str, _| typed.borrow_mut().push_str(keys)
+        };
+        let router = Router::new(tx, swallow.clone(), type_keys, std::thread::yield_now);
         Rig { router, rx, swallow, typed }
     }
 
@@ -1733,6 +1814,18 @@ mod tests {
     }
 
     #[test]
+    fn the_end_of_an_older_fix_does_not_end_the_hold_for_an_undo() {
+        let r = rig();
+        assert!(r.swallow.begin_capture(0));
+        r.swallow.offer_undo(1000);
+        assert!(r.plain(press(vk::BACK, 0)), "asks for the undo");
+        assert!(!r.swallow.end_capture(0), "the fix before is over, the undo has not begun");
+        assert!(r.plain(press(vk::BACK, 0)), "still held");
+        r.swallow.take_undo();
+        assert!(r.swallow.begin_capture(0) && r.swallow.end_capture(1));
+    }
+
+    #[test]
     fn letters_that_steer_the_pointer_are_neither_text_nor_captured() {
         const F: u32 = 0x46;
         let r = rig();
@@ -1783,7 +1876,7 @@ mod tests {
         assert!(r.router.free_stuck_keys(now_ms(), HERE).is_none(), "it has only just begun");
         let turn = r.swallow.turn();
         assert!(r.swallow.claim(&turn, 1));
-        assert!(r.router.free_stuck_keys(u64::MAX, HERE).is_none(), "stuck before `a` is in: nothing may overtake it");
+        assert!(r.router.free_stuck_keys(now_ms() + HOLD_MS + 1, HERE).is_none(), "stuck before `a` is in: nothing may overtake it");
         drop(turn);
         assert_eq!(r.router.free_stuck_keys(now_ms() + HOLD_MS + 1, HERE), Some(3));
         assert_eq!(r.typed(), "bc\u{8}");
@@ -1849,44 +1942,74 @@ mod tests {
     fn a_tab_right_after_the_wheel_is_the_apps() {
         for take_away in [Router::wheel as fn(&Router), |r| r.click(HERE), |r| r.foreign(0x41)] {
             let r = rig();
-            r.swallow.set_ghost_visible(true);
+            assert!(r.swallow.arm_tab(1, 0, 0));
             take_away(&r.router);
+            assert!(!r.plain(press(vk::TAB, 0)));
+            // The orchestrator has not heard of it yet and has just seen the picture painted.
+            assert!(!r.swallow.arm_tab(2, 0, 0));
             assert!(!r.plain(press(vk::TAB, 0)));
         }
     }
 
-    /// Two threads type held keys, one of them getting stuck at random; the app gets each key
-    /// once and in order.
+    /// Two threads type held keys into one app, one of them getting stuck at random; at the end
+    /// comes a Tab, which must not overtake any of them.
     #[test]
-    fn held_keys_keep_their_order_when_both_threads_type_them() {
-        for round in 0..300u64 {
-            let r = rig();
+    fn held_keys_and_what_follows_keep_their_order_on_two_threads() {
+        let mut by_hook = 0;
+        for round in 0..400u64 {
             let app = Arc::new(Mutex::new(String::new()));
-            assert!(r.swallow.begin_capture(0));
+            let swallow = Arc::new(SwallowState::default());
+            let type_keys = {
+                let app = app.clone();
+                move |keys: &str, _| app.lock().unwrap().push_str(keys)
+            };
+            let router = Router::new(crossbeam_channel::unbounded().0, swallow.clone(), type_keys, std::thread::yield_now);
+            assert!(swallow.begin_capture(0));
             let text = "abcdefgh";
-            assert!(text.chars().all(|c| r.key(c)));
+            for c in text.chars() {
+                assert!(router.press(press(0x41, 0), || false, move || Typed::Text(c.into())));
+            }
+            let pause = move |n: u64| std::thread::sleep(std::time::Duration::from_micros((round * 31 + n * 17) % 120));
             let main_loop = std::thread::spawn({
-                let (swallow, app) = (r.swallow.clone(), app.clone());
+                let (swallow, app) = (swallow.clone(), app.clone());
                 move || {
                     for (number, c) in (1..).zip(text.chars()) {
                         let turn = swallow.turn();
                         if swallow.claim(&turn, number) {
-                            if (round * 7 + number) % 5 == 0 {
-                                std::thread::sleep(std::time::Duration::from_micros(round % 90));
-                            }
+                            pause(number);
                             app.lock().unwrap().push(c);
                         }
                     }
                 }
             });
-            std::thread::sleep(std::time::Duration::from_micros(round % 70));
-            while !main_loop.is_finished() && r.router.free_stuck_keys(u64::MAX, HERE).is_none() {}
-            // What the hook thread typed goes in within its turn, so it is one piece.
-            let by_hook = r.typed();
+            pause(9);
+            if round % 3 == 0 {
+                by_hook += router.free_stuck_keys(now_ms() + HOLD_MS + 1, HERE).unwrap_or(0);
+            }
+            assert!(!router.press(press(vk::TAB, 0), || false, || Typed::Nothing));
+            app.lock().unwrap().push('|');
             main_loop.join().unwrap();
-            let by_main = app.lock().unwrap().clone();
-            assert_eq!(format!("{by_main}{by_hook}"), text, "round {round}");
+            assert_eq!(*app.lock().unwrap(), "abcdefgh|", "round {round}");
         }
+        assert!(by_hook > 0, "the hook thread never got to type");
+    }
+
+    #[test]
+    fn a_key_does_not_wait_forever_for_an_app_that_is_stuck_typing() {
+        let r = rig();
+        assert!(r.swallow.begin_capture(0) && r.key('a') && r.key('b'));
+        let turn = r.swallow.turn();
+        assert!(r.swallow.claim(&turn, 1));
+        let begun = Instant::now();
+        assert!(!r.plain(press(vk::TAB, 0)));
+        assert!(begun.elapsed().as_millis() < 250, "Windows gives up on the hook after 300 ms");
+        assert_eq!(r.router.free_stuck_keys(now_ms() + HOLD_MS + 1, HERE), None);
+        assert!(r.swallow.capturing());
+        assert_eq!(r.router.free_stuck_keys(now_ms() + 4 * HOLD_MS + 1, HERE), None);
+        assert!(!r.swallow.capturing(), "the keyboard works again");
+        drop(turn);
+        let turn = r.swallow.turn();
+        assert!(r.swallow.claim(&turn, 2), "b is the app's to type once it goes on");
     }
 
     // ---- Watch ----
@@ -1976,7 +2099,7 @@ mod tests {
     #[ignore]
     fn hooks_that_windows_dropped_come_back() {
         let (tx, _rx) = crossbeam_channel::unbounded();
-        CTX.with(|c| *c.borrow_mut() = Some(Router::new(tx, Arc::new(SwallowState::default()), |_| {})));
+        CTX.with(|c| *c.borrow_mut() = Some(Router::new(tx, Arc::new(SwallowState::default()), |_, _| {}, std::thread::yield_now)));
         let mut hooks = Hooks::install().unwrap();
         let mut watch = Watch::default();
         let mut turn = |hooks: &mut Hooks, looks: u32| {
@@ -2105,7 +2228,7 @@ mod tests {
         std::env::set_var("CC_ACCEPT_INJECTED", "1");
         let (tx, _rx) = crossbeam_channel::unbounded();
         let swallow = Arc::new(SwallowState::default());
-        let _handle = start(tx, swallow.clone(), |keys| {
+        let _handle = start(tx, swallow.clone(), |keys, _| {
             cc_inject::type_text_keys(keys, std::time::Duration::from_millis(12), || Some(())).unwrap();
         })
         .unwrap();
@@ -2142,7 +2265,7 @@ mod tests {
         let (tx, rx) = crossbeam_channel::unbounded();
         let swallow = Arc::new(SwallowState::default());
         let (done, took) = mpsc::channel();
-        let handle = start(tx, swallow.clone(), move |keys| {
+        let handle = start(tx, swallow.clone(), move |keys, _| {
             let begun = Instant::now();
             cc_inject::type_text_keys(keys, std::time::Duration::ZERO, || Some(())).unwrap();
             (0..40).for_each(|_| nudge());
@@ -2164,7 +2287,7 @@ mod tests {
     #[test]
     fn start_and_drop_installs_and_removes_hook() {
         let (tx, _rx) = crossbeam_channel::bounded(16);
-        let handle = start(tx, Arc::new(SwallowState::default()), |_| {}).expect("hook should install");
+        let handle = start(tx, Arc::new(SwallowState::default()), |_, _| {}).expect("hook should install");
         std::thread::sleep(std::time::Duration::from_millis(50));
         drop(handle); // joins the hook thread; must not hang
     }
@@ -2173,7 +2296,7 @@ mod tests {
     fn can_start_again_after_drop() {
         for _ in 0..3 {
             let (tx, _rx) = crossbeam_channel::bounded(16);
-            let h = start(tx, Arc::new(SwallowState::default()), |_| {}).expect("hook should install");
+            let h = start(tx, Arc::new(SwallowState::default()), |_, _| {}).expect("hook should install");
             drop(h);
         }
     }

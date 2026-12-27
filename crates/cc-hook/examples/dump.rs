@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo run -p cc-hook --example dump              # observe only, nothing is swallowed
-//! cargo run -p cc-hook --example dump -- --ghost   # ghost_visible=true: Tab/Ctrl+Tab/Esc are swallowed
+//! cargo run -p cc-hook --example dump -- --ghost   # a ghost is shown: Tab/Ctrl+Tab/Esc are swallowed
 //! cargo run -p cc-hook --example dump -- --revert  # revert window open: Left/Backspace swallowed -> RevertRequested
 //! ```
 //!
@@ -25,14 +25,16 @@ fn main() -> anyhow::Result<()> {
 
     let (tx, rx) = crossbeam_channel::bounded::<Stamped>(1024);
     let swallow = Arc::new(SwallowState::default());
-    swallow.set_ghost_visible(ghost);
+    if ghost {
+        swallow.arm_tab(1, 0, 0);
+    }
     if revert {
         swallow.offer_undo(now_ms() + RUN_FOR.as_millis() as u64);
     }
 
-    let handle = start(tx, swallow.clone(), |_| {})?;
+    let handle = start(tx, swallow.clone(), |_, _| {})?;
     println!(
-        "cc-hook dump: running for {}s (ghost_visible={ghost}, revert_window={revert}). Type in another window.",
+        "cc-hook dump: running for {}s (ghost={ghost}, revert_window={revert}). Type in another window.",
         RUN_FOR.as_secs()
     );
 
