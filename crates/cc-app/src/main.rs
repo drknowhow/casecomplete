@@ -356,8 +356,6 @@ struct App {
     /// The window whose field last gave its text through UIA. Once a field has, a fix there
     /// is typed only after reading that the field ends with the word.
     text_hwnd: isize,
-    /// This field has been asked for its text, whether it gave it or not.
-    text_tried: bool,
     /// How fixes landed per app (`Store::landing`), cached; refreshed with each check.
     landing: HashMap<String, Landing>,
     in_terminal: bool,
@@ -472,7 +470,6 @@ impl App {
             last_window: 0,
             last_element: 0,
             text_hwnd: 0,
-            text_tried: false,
             landing: HashMap::new(),
             in_terminal: false,
             bursts_fail: BURSTS_FAIL_EXES.iter().map(|exe| exe.to_string()).collect(),
@@ -719,6 +716,11 @@ impl App {
         self.pictures.clear();
         self.redraw = false;
         self.to_arm = None;
+        self.stop_the_model();
+    }
+
+    /// No more of the sentence is wanted.
+    fn stop_the_model(&mut self) {
         self.cancel.cancel();
         self.cancel = CancellationToken::new();
         // Tokens already on their way belong to the cancelled completion.
@@ -737,9 +739,7 @@ impl App {
             self.resync_at = Some(self.desk.now() + Duration::from_millis(50));
             return;
         }
-        let text = self.field().text_before_caret(CONTEXT_CHARS);
-        self.text_tried = true;
-        if let Some(t) = text {
+        if let Some(t) = self.field().text_before_caret(CONTEXT_CHARS) {
             self.text_hwnd = self.last_hwnd;
             if self.keys_in_flight() {
                 self.resync_at = Some(self.desk.now() + Duration::from_millis(50));
@@ -782,7 +782,6 @@ impl App {
         self.stop_looking();
         self.looked = None;
         self.fits = false;
-        self.text_tried = false;
         self.hides_spaces = false;
         if let Some((_, _, cancel)) = self.ahead.take() {
             cancel.cancel();
@@ -864,9 +863,7 @@ impl App {
             self.pending = true;
             return Look::Lags;
         }
-        let text = self.field().text_before_caret(CONTEXT_CHARS);
-        self.text_tried = true;
-        let Some(field) = text else {
+        let Some(field) = self.field().text_before_caret(CONTEXT_CHARS) else {
             // It has never given its text: there is only the shadow to go by.
             return if self.text_hwnd == self.last_hwnd { Look::No } else { Look::Fits };
         };
@@ -1137,11 +1134,17 @@ impl App {
         if sent.trim().is_empty() { "" } else { sent }
     }
 
-    /// The shadow is all there is to know of the text before the caret, so that a secret in it
-    /// is seen. Not so after a click, say, until the field has been read.
-    fn is_text_known(&self) -> bool {
-        let gives_none = self.in_terminal || (self.text_tried && self.text_hwnd != self.last_hwnd);
-        self.resync_at.is_none() && (self.shadow.anchored() || gives_none)
+    /// Whether the shadow is all there is to know of the text before the caret, so that a secret
+    /// in it is seen. Not so after a click, say, until the field has been read. A field that has
+    /// not given its text so far is asked once more: it may only have failed to.
+    fn is_text_known(&mut self) -> bool {
+        if self.resync_at.is_some() || self.shadow.anchored() || self.in_terminal {
+            return self.resync_at.is_none();
+        }
+        if self.text_hwnd != self.last_hwnd && self.field().text_before_caret(1).is_some() {
+            self.text_hwnd = self.last_hwnd;
+        }
+        self.text_hwnd != self.last_hwnd
     }
 
     /// The model's answer to what may follow the text before the word at the caret; asks it
@@ -1161,8 +1164,10 @@ impl App {
             return Ok(None);
         }
         // Looking at the focus may have found another field.
-        let before = self.before_word().filter(|_| self.is_text_known());
-        before.map(|before| self.ask_model(&before)).transpose()
+        match self.before_word() {
+            Some(before) if self.is_text_known() => self.ask_model(&before).map(Some),
+            _ => Ok(None),
+        }
     }
 
     /// What the model is sent to go on from `ctx`: recently accepted sentences in this app give
@@ -2221,9 +2226,7 @@ impl App {
         self.logprob_sum += logprob.unwrap_or_default();
         self.tok_count += 1;
         self.offer.confidence = (self.logprob_sum / self.tok_count as f32).exp();
-        // A newline in a ghost would submit the line in chat fields and terminals, and a tab
-        // leave the field.
-        let text = text.replace(char::is_control, "");
+        let (text, over) = offer::on_one_line(&text, !self.offer.text.trim().is_empty());
         let mut text = text.as_str();
         if self.space_typed && !text.is_empty() {
             self.space_typed = false;
@@ -2243,6 +2246,10 @@ impl App {
         // The next key decides whether this ghost stays; not worth UIA calls before that.
         if !self.ghost.trim().is_empty() && !self.keys_in_flight() && !self.draw() {
             self.cancel_ghost();
+            return;
+        }
+        if over {
+            self.stop_the_model();
         }
     }
 

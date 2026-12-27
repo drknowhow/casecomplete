@@ -1455,6 +1455,17 @@ fn a_secret_is_seen_when_its_label_is_cut_off() {
         asked += s.sim.questions.borrow().len();
     }
     assert!(asked > 10, "{asked}: once it is far enough away");
+    // The first time the field is asked for its text, it fails to give it.
+    let mut s = scene(vec![Field { text: "password: ".into(), readable: false, ..editor() }]);
+    s.app.auto_level = None;
+    s.sim.fields.borrow_mut()[0].readable = true;
+    for c in "abc ".chars() {
+        s.sim.press(Char(c));
+        s.turn();
+        s.sim.pass(Duration::from_millis(15));
+    }
+    s.wait(300);
+    assert!(s.sim.questions.borrow().is_empty(), "{:?}", s.asked_about(""));
     // It stands before the place that was clicked, and the field has not been read yet.
     for (typed, gap) in [("abc ", 40), ("example ", 15), ("meet me next morth ", 5)] {
         // Or the focus went there by itself, within the window or to another one.
@@ -1702,9 +1713,9 @@ fn no_word_is_offered_while_a_letter_is_missing() {
     assert_eq!(s.ghost().as_deref(), Some("rown"));
     // Nor in the middle of the word.
     let mut s = scene(vec![editor()]);
-    s.expects(&[(" brown", 0.5), (" bright", 0.4)]);
-    s.types("the quick br");
-    s.sim.press(Char('o'));
+    s.expects(&[(" tomorrow", 0.5), (" tonight", 0.4)]);
+    s.types("see you to");
+    s.sim.press(Char('m'));
     s.sim.fields.borrow_mut()[0].text.pop();
     for _ in 0..30 {
         s.turn();
@@ -1786,7 +1797,11 @@ fn two_keys_at_once_do_not_both_count_for_one_word() {
             sim.press(Plain(TAB));
             sim.press(Char('x'));
         });
-        s.press(Plain(BACK));
+        s.sim.press(Plain(BACK));
+        while !s.sim.text(0).contains('\t') {
+            s.turn();
+        }
+        assert!(s.app.resync_at.is_some(), "it may have left the field");
         s.wait(500);
         assert_eq!(s.sim.text(0), "so thhe \tx", "{when:?}");
         assert!(!s.app.swallow.capturing());
@@ -1992,7 +2007,8 @@ fn a_sentence_needs_no_word_to_begin_with() {
     // What is typed, what the model expects next, what it is then sent, what it writes, and
     // what is on show.
     type Case = (&'static str, &'static [(&'static str, f32)], &'static str, &'static [&'static str], Option<&'static str>);
-    let cases: [Case; 6] = [
+    let cases: [Case; 7] = [
+        ("so ", &[], "so", &["\n", " one", "\ttwo\r\n"], Some("one two")),
         ("Hello", &[], "Hello", &[",", " how"], Some(", how")),
         ("in ", &[(" 2026", 0.9)], "in", &[" 2026", " we"], Some("2026 we")),
         ("so ", &[(" refrig", 0.9)], "so", &["", " ", "3"], Some("3")),
@@ -2011,6 +2027,15 @@ fn a_sentence_needs_no_word_to_begin_with() {
         s.press(Plain(TAB));
         assert_eq!(s.sim.text(0), format!("{typed}{}", ghost.unwrap_or("\t")), "{typed:?}");
     }
+    // The sentence ends with its line.
+    let mut s = scene(vec![editor()]);
+    s.types("Hello");
+    s.press(key);
+    [" how", "\n", " are"].into_iter().for_each(|t| s.token(t, 0.5));
+    assert_eq!(s.ghost().as_deref(), Some(" how"));
+    s.press(Plain(TAB));
+    s.wait(300);
+    assert_eq!((s.sim.text(0).as_str(), s.ghost()), ("Hello how", None));
     // Nor an answer about one.
     let mut s = scene(vec![editor()]);
     s.sim.slow.set(true);
