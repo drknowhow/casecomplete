@@ -840,8 +840,7 @@ impl App {
         let begins = self.shadow.text().chars().next_back().is_none_or(char::is_whitespace);
         let first = begins || word::cut(self.shadow.text(), false).is_some_and(|cut| cut.typed.chars().count() == 1);
         // Later letters of a word need no look unless one of them is offered something.
-        let known = !first && self.shadow.anchored() && self.desk.foreground() == self.last_window;
-        let look = if known { Look::Fits } else { self.look_at_field(true) };
+        let look = if first || !self.shadow.anchored() { self.look_at_field(true) } else { Look::Fits };
         if look == Look::Lags {
             return;
         }

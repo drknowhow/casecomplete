@@ -47,7 +47,7 @@ fn seed(db: &Path) -> anyhow::Result<()> {
     let apps = ["WindowsTerminal.exe", "chrome.exe", "slack.exe", "OUTLOOK.EXE", "notepad.exe"];
     let fixes = [("teh", "the"), ("adn", "and"), ("recieve", "receive"), ("wierd", "weird"), ("thhe", "the"), ("dimitr", "Dimitri"), ("taht", "that"), ("seperate", "separate")];
     let rules = ["spell", "autocorrect", "sentence_capitalization", "repeated_word"];
-    let texts = ["app running after a reboot.", "that would be great.", "let me know if that works.", "for the quick turnaround.", "I have been stuck on it."];
+    let texts = ["tomorrow", "meeting", "because", " morning", "ything", "ormation", "report", " please"];
     let mut insert = conn.prepare(
         "INSERT INTO events(ts, app_exe, source, rule, severity, confidence, context_before, original, replacement, action, outcome, outcome_ts, latency_ms) \
          VALUES (?1, ?2, ?3, ?4, 'S1', ?5, NULL, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -59,13 +59,13 @@ fn seed(db: &Path) -> anyhow::Result<()> {
         for _ in 0..(14 + rng.below(14)) {
             let ts = now - day * DAY_MS - rng.below(span as u64) as i64;
             let app = apps[rng.below(apps.len() as u64) as usize];
-            let conf = (rng.unit() * rng.unit().sqrt()).clamp(0.02, 0.98);
+            let conf = 0.7 + 0.29 * rng.unit();
             let p = (base * (0.4 + conf * 1.3)).clamp(0.02, 0.9);
             let rest = ["ignored", "ignored", "ignored", "typed", "unknown", "reverted"][rng.below(6) as usize];
             let outcome = if rng.unit() < p { "accepted" } else { rest };
-            let latency = 70 + rng.below(100) as i64 + if rng.below(10) == 0 { rng.below(250) as i64 } else { 0 };
+            let latency = 45 + rng.below(50) as i64 + if rng.below(10) == 0 { rng.below(250) as i64 } else { 0 };
             let text = texts[rng.below(texts.len() as u64) as usize];
-            insert.execute(rusqlite::params![ts, app, "llm_complete", "complete", conf, "", text, "suggested", outcome, ts + 2000, latency])?;
+            insert.execute(rusqlite::params![ts, app, "llm_complete", "word", conf, "", text, "suggested", outcome, ts + 2000, latency])?;
         }
         for _ in 0..(8 + rng.below(12)) {
             let ts = now - day * DAY_MS - rng.below(span as u64) as i64;
