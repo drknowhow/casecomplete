@@ -32,7 +32,7 @@ fn main() -> anyhow::Result<()> {
         swallow.offer_undo(now_ms() + RUN_FOR.as_millis() as u64);
     }
 
-    let handle = start(tx, swallow.clone(), |_, _| {})?;
+    let handle = start(tx, swallow.clone(), |_, _, _| {})?;
     println!(
         "cc-hook dump: running for {}s (ghost={ghost}, revert_window={revert}). Type in another window.",
         RUN_FOR.as_secs()
