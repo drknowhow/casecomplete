@@ -470,9 +470,11 @@ impl App {
         }
     }
 
-    /// The user deleted what was taken from the last suggestion.
+    /// The user deleted what was taken from the last suggestion. Later than `UNDO_WITHIN` that
+    /// is ordinary editing, also when the rest of the suggestion was on show until now.
     fn take_undone(&mut self) {
-        if let Some(taken) = self.taken.take() {
+        let now = self.desk.now();
+        if let Some(taken) = self.taken.take().filter(|taken| !taken.settled(now)) {
             self.trace.say("ended", &self.last_exe, 0, Outcome::Reverted.as_str());
             self.outcome(taken.event_id, Outcome::Reverted);
         }
@@ -595,10 +597,12 @@ impl App {
     fn cancel_ghost(&mut self) {
         // First, so that no Tab is swallowed for a suggestion that is on its way out.
         self.swallow.disarm_tab();
+        // Also one that is still on its way, and whose text the user has typed to the end.
+        let on_show = self.on_show();
         // What was painted since the last look was on the screen too.
         self.note_painted();
         self.end_offer();
-        if !self.ghost.is_empty() || self.ghost_visible {
+        if on_show {
             self.desk.hide_overlay();
         }
         if self.ghost_visible {
@@ -930,6 +934,7 @@ impl App {
             if number == painted.shown {
                 self.offer.seen(number, end, painted.at.unwrap_or_else(|| self.desk.now()));
                 self.trace.say("shown", &self.last_exe, self.ghost.chars().count(), "");
+                self.ghost_visible = true;
                 newest = Some(number);
             }
         }
@@ -939,7 +944,6 @@ impl App {
     /// Lets Tab take the ghost once it is on the screen, and only as far as it is to be seen.
     fn look_at_pictures(&mut self) {
         if let Some(number) = self.note_painted() {
-            self.ghost_visible = true;
             self.swallow.arm_tab(number, self.applied, self.wheels);
         }
         let failed = self.desk.painted().failed;
@@ -1642,15 +1646,17 @@ impl App {
     /// from a capture pass `self.applied`.
     fn on_key(&mut self, seq: u64, ev: HookEvent) {
         log::trace!("key #{seq} {} ghost_visible={}", logfile::kind(&ev), self.ghost_visible);
-        self.hides = match ev {
+        let hides = match ev {
             HookEvent::Esc => "esc",
             HookEvent::Click => "click",
             HookEvent::Wheel => "wheel",
             HookEvent::Unseen => "unseen",
             _ => "key",
         };
+        // A held key can be handled in the middle of another event.
+        let before = std::mem::replace(&mut self.hides, hides);
         self.handle_key(seq, ev);
-        self.hides = "other";
+        self.hides = before;
     }
 
     fn handle_key(&mut self, seq: u64, ev: HookEvent) {
@@ -1670,6 +1676,11 @@ impl App {
             self.capture_turns = 0;
             self.last_fix = None;
             return;
+        }
+        if !reached_app && matches!(ev, HookEvent::Tab(_) | HookEvent::CtrlTab(_) | HookEvent::Esc) {
+            // The keys held when it was pressed come before it, and may change what is left of
+            // the suggestion.
+            self.flush_replay();
         }
         if ev == HookEvent::Wheel {
             self.wheels += 1;
