@@ -3,11 +3,12 @@
 //!
 //! Contract:
 //! - `type_text`: KEYEVENTF_UNICODE key down/up pairs in one SendInput call. '\n' is sent as
-//!   VK_RETURN and '\t' as VK_TAB. Surrogate pairs sent as two UNICODE events.
+//!   VK_RETURN, '\t' as VK_TAB and [`SHIFT_ENTER`] as what it says. Surrogate pairs sent as two UNICODE events.
 //! - `backspace(n)`: n VK_BACK presses in one SendInput call.
 //! - `press(vk, ctrl, shift, alt)`: a single chord.
 //! - `select_back(n)`: n x Shift+Left (used by the select-and-retype strategy).
-//! - Text and Backspaces are what they are also while Ctrl is held: see `send_as_text`.
+//! - Text and Backspaces are what they are also while Ctrl or Shift is held: see
+//!   `send_as_text`.
 //! - All injected events are tagged with `dwExtraInfo = INJECT_TAG` so cc-hook can
 //!   recognise them (in addition to LLKHF_INJECTED).
 
@@ -19,14 +20,18 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThre
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
-    VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LSHIFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RCONTROL,
+    VK_RETURN, VK_RIGHT, VK_RSHIFT, VK_SHIFT, VK_TAB, VK_UP,
     VK_V,
 };
 
 pub const INJECT_TAG: usize = 0x4343_4F4D; // "CCOM"
-/// Tag of a held Ctrl put back down after [`send_as_text`]. cc-hook stops it if the user has
-/// let go of the key meanwhile.
-pub const CTRL_BACK_TAG: usize = 0x4343_4F42; // "CCOB"
+/// Tag of a held Ctrl or Shift put back down after [`send_as_text`]. cc-hook stops it if the
+/// user has let go of the key meanwhile.
+pub const BACK_TAG: usize = 0x4343_4F42; // "CCOB"
+
+/// Enter with Shift, which begins a new line where Enter alone may send a message.
+pub const SHIFT_ENTER: char = '\u{2028}';
 
 /// Above the tag, `dwExtraInfo` has room for a number that [`Turn::sends`] may give each record.
 pub const NUMBER_SHIFT: u32 = 32;
@@ -219,58 +224,64 @@ pub fn shortcut_modifier_held() -> bool {
     key_held(VK_CONTROL) || alt_or_win_held()
 }
 
-/// Shift is held, with which Tab goes back and Enter does not send.
-pub fn shift_held() -> bool {
-    key_held(VK_SHIFT)
-}
-
 /// Alt or Win is held, so an injected key would fire a shortcut.
 pub fn alt_or_win_held() -> bool {
     [VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(key_held)
 }
 
 /// Sends `records` so that a held Ctrl does not turn them into shortcuts: it is let go of for
-/// them and put back down after them.
+/// them and put back down after them. So is Shift for Tab and Enter, which are other keys with
+/// it; letters go in as what they are ([`char_inputs`]).
 fn send_as_text(mut records: Vec<INPUT>, turn: &impl Turn) -> Result<()> {
-    let held: Vec<VIRTUAL_KEY> = [VK_LCONTROL, VK_RCONTROL].into_iter().filter(|ctrl| key_held(*ctrl)).collect();
+    let held: Vec<VIRTUAL_KEY> = in_the_way(&records).iter().copied().filter(|key| key_held(*key)).collect();
     // With Alt down too it is AltGr, and Alt alone would make the text a menu shortcut.
     let around = !records.is_empty() && !held.is_empty() && !key_held(VK_MENU);
     if around {
-        records = around_ctrl(records, &held);
+        records = without(records, &held);
     }
     turn.sends(&mut records);
     let sent = send_batch(&records);
     if around && sent.is_err() {
-        // Part of it may have gone in, without the end that puts Ctrl back down.
-        let _ = send_batch(&ctrl_back(&held));
+        // Part of it may have gone in, without the end that puts them back down.
+        let _ = send_batch(&back_down(&held));
     }
     sent
 }
 
+/// The keys that must not be held while `records` go in.
+fn in_the_way(records: &[INPUT]) -> &'static [VIRTUAL_KEY] {
+    // SAFETY: cc-inject makes nothing but keyboard records.
+    let changes = |r: &INPUT| matches!(unsafe { r.Anonymous.ki.wVk }, VK_RETURN | VK_TAB);
+    let all = &[VK_LCONTROL, VK_RCONTROL, VK_LSHIFT, VK_RSHIFT];
+    if records.iter().any(changes) { all } else { &all[..2] }
+}
+
 /// Pure record builder for `send_as_text`.
-pub(crate) fn around_ctrl(records: Vec<INPUT>, held: &[VIRTUAL_KEY]) -> Vec<INPUT> {
-    let mut out: Vec<INPUT> = held.iter().map(|ctrl| vk_event(ctrl.0, true, *ctrl == VK_RCONTROL)).collect();
+pub(crate) fn without(records: Vec<INPUT>, held: &[VIRTUAL_KEY]) -> Vec<INPUT> {
+    let mut out: Vec<INPUT> = held.iter().map(|key| vk_event(key.0, true, *key == VK_RCONTROL)).collect();
     out.extend(records);
-    out.extend(ctrl_back(held));
+    out.extend(back_down(held));
     out
 }
 
-fn ctrl_back(held: &[VIRTUAL_KEY]) -> Vec<INPUT> {
+fn back_down(held: &[VIRTUAL_KEY]) -> Vec<INPUT> {
     held.iter()
-        .map(|ctrl| {
-            let extended = if *ctrl == VK_RCONTROL { KEYEVENTF_EXTENDEDKEY.0 } else { 0 };
-            tagged_input(ctrl.0, 0, extended, CTRL_BACK_TAG)
+        .map(|key| {
+            let extended = if *key == VK_RCONTROL { KEYEVENTF_EXTENDEDKEY.0 } else { 0 };
+            tagged_input(key.0, 0, extended, BACK_TAG)
         })
         .collect()
 }
 
-/// The key of a character that is always typed as one.
-fn key_of(ch: char) -> Option<VIRTUAL_KEY> {
-    match ch {
-        '\n' => Some(VK_RETURN),
-        '\t' => Some(VK_TAB),
-        _ => None,
-    }
+/// The records of a character that is always typed as one key, whatever the layout.
+fn as_key(ch: char) -> Option<Vec<INPUT>> {
+    let (key, shift) = match ch {
+        '\n' => (VK_RETURN, false),
+        '\t' => (VK_TAB, false),
+        SHIFT_ENTER => (VK_RETURN, true),
+        _ => return None,
+    };
+    Some(press_inputs(key.0, false, shift, false))
 }
 
 /// Records for one character: modifiers down, key down/up, modifiers up; or a unicode pair.
@@ -278,8 +289,8 @@ fn key_of(ch: char) -> Option<VIRTUAL_KEY> {
 /// key types and Caps Lock would flip a letter's case, so in those states the character goes
 /// as a unicode packet, which neither affects.
 pub(crate) fn char_inputs(ch: char, scan: impl Fn(u16) -> i16, live: Live) -> Vec<INPUT> {
-    if let Some(key) = key_of(ch) {
-        return vec![vk_event(key.0, false, false), vk_event(key.0, true, false)];
+    if let Some(records) = as_key(ch) {
+        return records;
     }
     if ch == '\r' {
         return Vec::new();
@@ -507,7 +518,7 @@ pub(crate) fn unicode_inputs(text: &str) -> Vec<INPUT> {
     for ch in text.chars() {
         match ch {
             '\r' => {}
-            '\n' | '\t' => out.extend(key_of(ch).iter().flat_map(|key| [vk_event(key.0, false, false), vk_event(key.0, true, false)])),
+            '\n' | '\t' | SHIFT_ENTER => out.extend(as_key(ch).into_iter().flatten()),
             _ => {
                 // A char outside the BMP encodes to two units (surrogate pair), each sent
                 // as its own UNICODE down/up pair.
@@ -633,8 +644,29 @@ mod tests {
     }
 
     #[test]
+    fn shift_is_in_the_way_of_tab_and_enter_only() {
+        let shift = [VK_LSHIFT, VK_RSHIFT];
+        for (records, matters) in [
+            (unicode_inputs("aB "), false),
+            (backspace_inputs(2), false),
+            (unicode_inputs("\n"), true),
+            (unicode_inputs("a\t"), true),
+            (char_inputs(SHIFT_ENTER, |_| -1, Live::default()), true),
+        ] {
+            let keys = in_the_way(&records);
+            assert!(keys.starts_with(&[VK_LCONTROL, VK_RCONTROL]));
+            assert_eq!(keys[2..], shift[..if matters { 2 } else { 0 }]);
+        }
+        // Enter with Shift brings its own.
+        for records in [unicode_inputs("\u{2028}"), char_inputs(SHIFT_ENTER, |_| -1, Live { modifier_held: true, ..Live::default() })] {
+            let seq: Vec<_> = records.iter().map(fields).map(|x| (x.0, is_up(x.2))).collect();
+            assert_eq!(seq, [(VK_SHIFT.0, false), (VK_RETURN.0, false), (VK_RETURN.0, true), (VK_SHIFT.0, true)]);
+        }
+    }
+
+    #[test]
     fn a_held_ctrl_is_let_go_of_and_put_back_around_the_text() {
-        let f: Vec<_> = around_ctrl(backspace_inputs(1), &[VK_LCONTROL, VK_RCONTROL]).iter().map(fields).collect();
+        let f: Vec<_> = without(backspace_inputs(1), &[VK_LCONTROL, VK_RCONTROL]).iter().map(fields).collect();
         let seq: Vec<_> = f.iter().map(|x| (x.0, is_up(x.2), x.3)).collect();
         let (left, right) = (VK_LCONTROL.0, VK_RCONTROL.0);
         assert_eq!(
@@ -644,8 +676,8 @@ mod tests {
                 (right, true, INJECT_TAG),
                 (VK_BACK.0, false, INJECT_TAG),
                 (VK_BACK.0, true, INJECT_TAG),
-                (left, false, CTRL_BACK_TAG),
-                (right, false, CTRL_BACK_TAG),
+                (left, false, BACK_TAG),
+                (right, false, BACK_TAG),
             ]
         );
         assert!(f.iter().all(|x| (x.0 == right) == (x.2 & KEYEVENTF_EXTENDEDKEY.0 != 0)));

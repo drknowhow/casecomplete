@@ -42,7 +42,6 @@ pub trait Desk {
 
     fn shortcut_modifier_held(&self) -> bool;
     fn alt_or_win_held(&self) -> bool;
-    fn shift_held(&self) -> bool;
     /// Deletes `delete` characters and types `text`, at once unless it is long. None when it is
     /// in, else after how many Backspaces it was stopped.
     fn retype<'t>(&self, delete: usize, text: &str, go_on: GoOn<'_, 't>) -> Result<Option<usize>>;
@@ -117,9 +116,6 @@ impl Desk for Windows {
     }
     fn alt_or_win_held(&self) -> bool {
         cc_inject::alt_or_win_held()
-    }
-    fn shift_held(&self) -> bool {
-        cc_inject::shift_held()
     }
     fn retype<'t>(&self, delete: usize, text: &str, go_on: GoOn<'_, 't>) -> Result<Option<usize>> {
         cc_inject::retype(delete, text, go_on)

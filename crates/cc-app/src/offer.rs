@@ -151,18 +151,20 @@ impl Taken {
     }
 }
 
+const NEW_LINES: [char; 4] = ['\r', '\n', '\u{2028}', '\u{2029}'];
+
 /// What follows the empty lines at the start of `token`, None when it does not begin with one.
 pub fn after_empty_lines(token: &str) -> Option<&str> {
     let text = token.trim_start().len();
-    let end = token[..token.len() - text].rfind(['\r', '\n'])?;
-    Some(&token[end + 1..])
+    let end = token[..token.len() - text].rfind(NEW_LINES)?;
+    Some(token[end..].trim_start_matches(NEW_LINES))
 }
 
 /// What a grey text shows of `token`, which the model wrote, and whether the sentence is over,
 /// as it is with its line: a new line typed into a chat field sends the message, and a tab leaves
 /// the field.
 pub fn first_line(token: &str) -> (String, bool) {
-    let end = token.find(['\r', '\n']);
+    let end = token.find(NEW_LINES);
     let line = &token[..end.unwrap_or(token.len())];
     (line.replace('\t', " ").replace(char::is_control, ""), end.is_some())
 }
@@ -177,6 +179,7 @@ mod tests {
             (" how", " how", false),
             ("how\nare", "how", true),
             ("\r\n", "", true),
+            ("so\u{2028}it", "so", true),
             ("so\tit\u{7}s", "so its", false),
         ] {
             assert_eq!(first_line(token), (shown.into(), over), "{token:?}");

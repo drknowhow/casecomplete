@@ -40,7 +40,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use cc_inject::{CTRL_BACK_TAG, INJECT_TAG, NUMBER_SHIFT};
+use cc_inject::{BACK_TAG, INJECT_TAG, NUMBER_SHIFT, SHIFT_ENTER};
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -100,7 +100,7 @@ pub enum HookEvent {
     /// A text key swallowed while capture was on, its number among them
     /// ([`SwallowState::end_capture`]), and the window in front that it was typed into. The
     /// orchestrator must replay it there after its own injection. '\u{8}' is Backspace, '\n'
-    /// is Enter and '\t' is Tab.
+    /// is Enter, '\t' is Tab, and [`SHIFT_ENTER`] is what it says.
     Captured(char, u64, isize),
     /// A mouse button went down: the caret may have moved or another field taken focus.
     Click,
@@ -160,7 +160,7 @@ impl Field {
             None => self.left.clear(),
         }
         // Enter may have sent a message, Tab have moved the focus and Backspace emptied the field.
-        self.asks &= !matches!(c, '\n' | '\t' | '\u{8}');
+        self.asks &= !matches!(c, '\n' | SHIFT_ENTER | '\t' | '\u{8}');
     }
     /// The caret or the focus may be elsewhere.
     fn leave(&mut self) {
@@ -312,7 +312,7 @@ struct Sending {
 /// The number of a record, 0 for none, and its tag. None for a key that cc-inject did not send.
 fn own_key(extra: usize) -> Option<(u32, usize)> {
     let (number, tag) = ((extra >> NUMBER_SHIFT) as u32, extra & u32::MAX as usize);
-    (tag == INJECT_TAG || tag == CTRL_BACK_TAG).then_some((number, tag))
+    (tag == INJECT_TAG || tag == BACK_TAG).then_some((number, tag))
 }
 
 fn next(number: u32) -> u32 {
@@ -872,9 +872,9 @@ pub struct Router {
     let_go_on: fn(),
     /// Sends records and tells whether they went in.
     send: Box<dyn Fn(&[INPUT]) -> bool>,
-    /// The left and the right Ctrl are held, as the keyboard says. Windows' own key state
-    /// also follows what cc-inject sends.
-    ctrl_held: [Cell<bool>; 2],
+    /// The left and the right Ctrl and Shift are held, as the keyboard says. Windows' own key
+    /// state also follows what cc-inject sends.
+    really_held: [Cell<bool>; 4],
     caps: Cell<Caps>,
     /// The key that was taken from the app last, for as long as it is down, else 0: when it
     /// repeats, that is no second wish, and not for the app either.
@@ -905,7 +905,7 @@ impl Router {
                 let sent = cc_inject::send_batch(records);
                 sent.inspect_err(|e| log::warn!("cc-hook: the rest of an edit did not go in: {e:#}")).is_ok()
             }),
-            ctrl_held: Default::default(),
+            really_held: Default::default(),
             caps: Cell::new(Caps::Up),
             taken_down: Cell::default(),
             held: RefCell::default(),
@@ -922,15 +922,13 @@ impl Router {
         if is_modifier(p.vk) {
             let shift = matches!(p.vk, vk::SHIFT | vk::LSHIFT | vk::RSHIFT);
             let ctrl = matches!(p.vk, vk::CONTROL | vk::LCONTROL | vk::RCONTROL);
-            // Giving the held keys back would stop an undo half way. The orchestrator lets go of
-            // Ctrl for what it sends, and waits for Shift where that matters.
-            let waits = state.undoing() && (shift || ctrl);
-            if waits || (shift && !self.holds_a_key_for_shift()) || p.vk == vk::CAPITAL {
+            // Giving the held keys back would stop an undo half way. They come out right with
+            // Ctrl held too, see `cc_inject`.
+            if shift || p.vk == vk::CAPITAL || (ctrl && state.undoing()) {
                 // In the middle of what is just going in it would change the letters after it.
                 drop(state.capturing().then(|| self.go_first()));
             } else {
-                // With Ctrl, Alt or Win down, the held keys would become shortcuts. With Shift a
-                // held Tab would go back, and a held Enter not send.
+                // With Ctrl, Alt or Win down, the held keys would become shortcuts.
                 self.let_held_keys_go_first(p.window);
             }
             (self.report)(state.passed(), HookEvent::Other(p.vk));
@@ -1001,7 +999,7 @@ impl Router {
         let chars = match (&typed, &ev) {
             (Typed::Text(text), _) => &text.chars[..text.len],
             (Typed::Nothing, HookEvent::Backspace) => &['\u{8}'],
-            (Typed::Nothing, HookEvent::Enter) => &['\n'],
+            (Typed::Nothing, HookEvent::Enter) => if p.shift { &[SHIFT_ENTER] } else { &['\n'] },
             // Held like a letter behind an undo: going ahead of it, it would call the undo off.
             (Typed::Nothing, HookEvent::Tab(0)) if !p.shift && !p.win && state.undoing() => &['\t'],
             _ => &[][..],
@@ -1036,13 +1034,6 @@ impl Router {
                 false
             }
         }
-    }
-
-    /// Whether a held key is still to be typed that is another one with Shift. Letters are sent
-    /// as what they are.
-    fn holds_a_key_for_shift(&self) -> bool {
-        let typed = self.swallow.typed.load(Ordering::SeqCst);
-        self.held.borrow().iter().any(|k| k.number > typed && matches!(k.c, '\t' | '\n'))
     }
 
     fn captured(&self, key: Held) {
@@ -1507,9 +1498,9 @@ fn handle_key(msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
     }
     let own = own_key(kb.dwExtraInfo);
     let tag = own.map(|(_, tag)| tag);
-    if let Some(held) = follow_ctrl(kb.vkCode, tag, down) {
+    if let Some(held) = follow_held(kb.vkCode, tag, down) {
         // Keys reach this procedure in the order they happen, so this is the place to tell
-        // whether the user let go of Ctrl before it was put back down. It would stay down.
+        // whether the user let go of it before it was put back down. It would stay down.
         return !held;
     }
     if own.is_some() {
@@ -1556,19 +1547,21 @@ fn handle_key(msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
     })
 }
 
-/// Notes whether the user holds Ctrl. For the Ctrl that cc-inject puts back down, returns
+/// Notes whether the user holds Ctrl and Shift. For one that cc-inject puts back down, returns
 /// whether the user still does.
-fn follow_ctrl(vk: u32, tag: Option<usize>, down: bool) -> Option<bool> {
+fn follow_held(vk: u32, tag: Option<usize>, down: bool) -> Option<bool> {
     let side = match vk {
         vk::CONTROL | vk::LCONTROL => 0,
         vk::RCONTROL => 1,
+        vk::SHIFT | vk::LSHIFT => 2,
+        vk::RSHIFT => 3,
         _ => return None,
     };
     CTX.with(|cell| {
         let guard = cell.try_borrow().ok()?;
-        let held = &guard.as_ref()?.ctrl_held[side];
+        let held = &guard.as_ref()?.really_held[side];
         match tag {
-            Some(CTRL_BACK_TAG) => return Some(held.get()),
+            Some(BACK_TAG) => return Some(held.get()),
             Some(_) => {}
             None => held.set(down),
         }
@@ -2085,16 +2078,31 @@ mod tests {
     }
 
     #[test]
+    fn shift_goes_back_down_only_while_the_user_holds_it() {
+        const WM_KEYUP: u32 = 0x0101;
+        let _ctx = install_ctx();
+        for (vk, other) in [(vk::LSHIFT, vk::RSHIFT), (vk::RSHIFT, vk::LCONTROL)] {
+            let back = kb(vk, LLKHF_INJECTED.0, BACK_TAG);
+            assert!(!feed(WM_KEYDOWN, &kb(vk, 0, 0)));
+            assert!(!feed(WM_KEYUP, &kb(vk, LLKHF_INJECTED.0, INJECT_TAG)));
+            assert!(!feed(WM_KEYDOWN, &back), "still held");
+            assert!(feed(WM_KEYDOWN, &kb(other, LLKHF_INJECTED.0, BACK_TAG)), "the other one is not");
+            assert!(!feed(WM_KEYUP, &kb(vk, 0, 0)));
+            assert!(feed(WM_KEYDOWN, &back), "let go of meanwhile");
+        }
+    }
+
+    #[test]
     fn ctrl_goes_back_down_only_while_the_user_holds_it() {
         const WM_KEYUP: u32 = 0x0101;
         let (_rx, swallow) = install_ctx();
         let ctrl = |extra| kb(vk::LCONTROL, if extra == 0 { 0 } else { LLKHF_INJECTED.0 }, extra);
-        let back = ctrl(CTRL_BACK_TAG);
+        let back = ctrl(BACK_TAG);
         assert!(feed(WM_KEYDOWN, &back), "never held");
         assert!(!feed(WM_KEYDOWN, &ctrl(0)));
         assert!(!feed(WM_KEYUP, &ctrl(INJECT_TAG)));
         assert!(!feed(WM_KEYDOWN, &back), "our own release is not the user's");
-        assert!(feed(WM_KEYDOWN, &kb(vk::RCONTROL, LLKHF_INJECTED.0, CTRL_BACK_TAG)), "the other one");
+        assert!(feed(WM_KEYDOWN, &kb(vk::RCONTROL, LLKHF_INJECTED.0, BACK_TAG)), "the other one");
         assert!(!feed(WM_KEYUP, &ctrl(0)));
         assert!(feed(WM_KEYDOWN, &back), "let go of meanwhile");
         assert_eq!(swallow.passed(), 0);
@@ -2485,11 +2493,12 @@ mod tests {
     #[test]
     fn a_sentence_can_be_asked_for_until_the_caret_may_be_elsewhere() {
         type Act = (&'static str, fn(&Rig));
-        let away: [Act; 8] = [
+        let away: [Act; 9] = [
             ("click", |r| r.router.click(HERE)),
             ("another program's key", |r| r.router.foreign(0x41)),
             ("Tab", |r| { r.plain(press(vk::TAB, 0)); }),
             ("Enter", |r| { r.plain(press(vk::RETURN, 0)); }),
+            ("Shift+Enter", |r| { r.plain(Press { shift: true, ..press(vk::RETURN, 0) }); }),
             ("Backspace", |r| { r.plain(press(vk::BACK, 0)); }),
             ("Home", |r| { r.plain(press(vk::HOME, 0)); }),
             ("Ctrl+L", |r| { r.plain(Press { ctrl: true, ..press(0x4C, 0) }); }),
@@ -2548,23 +2557,15 @@ mod tests {
     }
 
     #[test]
-    fn shift_comes_after_a_held_tab_and_not_after_letters() {
-        for (keys, first) in [("ab\u{8}", ""), ("a\t", "a\t"), ("\n", "\n")] {
+    fn enter_is_held_with_or_without_its_shift() {
+        for (shift, held) in [(false, '\n'), (true, SHIFT_ENTER)] {
             let r = rig();
-            r.swallow.offer_undo(1000);
-            assert!(r.plain(press(vk::BACK, 0)));
-            for c in keys.chars() {
-                assert!(match c {
-                    '\t' => r.plain(press(vk::TAB, 0)),
-                    '\n' => r.plain(press(vk::RETURN, 0)),
-                    '\u{8}' => r.plain(press(vk::BACK, 0)),
-                    _ => r.key(c),
-                });
-            }
-            // Before they are typed again.
-            r.swallow.take_undo();
-            goes_down(&r.router, vk::LSHIFT);
-            assert_eq!((r.typed().as_str(), r.swallow.capturing()), (first, first.is_empty()), "{keys:?}");
+            assert!(r.swallow.begin_capture(0));
+            assert!(r.plain(Press { shift, ..press(vk::RETURN, 0) }));
+            assert!(matches!(r.events()[..], [(0, E::Captured(c, 1, HERE))] if c == held));
+            // Also when the hook thread has to type it.
+            r.router.click(HERE);
+            assert_eq!(r.typed(), held.to_string());
         }
     }
 
