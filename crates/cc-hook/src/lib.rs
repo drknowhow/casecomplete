@@ -2168,6 +2168,7 @@ mod tests {
     struct Fields {
         window: windows::Win32::Foundation::HWND,
         edits: [windows::Win32::Foundation::HWND; 2],
+        clicks: Cell<i32>,
     }
 
     impl Fields {
@@ -2177,7 +2178,7 @@ mod tests {
                 let style = WS_OVERLAPPED | WS_CAPTION | WS_VISIBLE;
                 let window = CreateWindowExW(WS_EX_TOPMOST, w!("STATIC"), w!("CaseComplete test"), style, 300, 300, 420, 160, None, None, None, None).unwrap();
                 let edit = |y| CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!(""), WS_CHILD | WS_VISIBLE, 10, y, 380, 30, window, None, None, None).unwrap();
-                let fields = Fields { window, edits: [edit(10), edit(60)] };
+                let fields = Fields { window, edits: [edit(10), edit(60)], clicks: Cell::new(0) };
                 let _ = SetForegroundWindow(window);
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(fields.edits[0]);
                 fields.pump(200);
@@ -2230,21 +2231,35 @@ mod tests {
             unsafe { SendInput(&press, std::mem::size_of::<INPUT>() as i32) };
         }
 
-        /// A click into a field; the pointer goes back to where it was.
-        fn click(&self, edit: usize) {
+        /// A click into the field that does not have the focus. Returns how long it took to
+        /// arrive. Only then does the pointer go back to where it was: a click counts where the
+        /// pointer is when it arrives, and that must not be another window.
+        fn click(&self, edit: usize) -> std::time::Duration {
             use windows::Win32::Foundation::{POINT, RECT};
             use windows::Win32::UI::Input::KeyboardAndMouse::*;
-            use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect, SetCursorPos};
+            use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect, SetCursorPos, WindowFromPoint};
             assert!(self.in_front(), "another window came to the front");
             let button = |flags| INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, ..Default::default() } } };
             unsafe {
                 let (mut was, mut r) = (POINT::default(), RECT::default());
                 GetCursorPos(&mut was).unwrap();
                 GetWindowRect(self.edits[edit], &mut r).unwrap();
-                SetCursorPos((r.left + r.right) / 2, (r.top + r.bottom) / 2).unwrap();
+                // Another place each time: two quick clicks into one make a double click, for
+                // which a text field does not take the focus.
+                let n = self.clicks.replace(self.clicks.get() + 1);
+                let at = POINT { x: r.left + 30 + n % 10 * 30, y: (r.top + r.bottom) / 2 };
+                assert!(WindowFromPoint(at) == self.edits[edit], "something covers the field");
+                SetCursorPos(at.x, at.y).unwrap();
+                let sent = Instant::now();
                 SendInput(&[button(MOUSEEVENTF_LEFTDOWN), button(MOUSEEVENTF_LEFTUP)], std::mem::size_of::<INPUT>() as i32);
+                while GetFocus() != self.edits[edit] {
+                    assert!(sent.elapsed().as_secs() < 2, "the click did not arrive");
+                    self.pump(1);
+                }
+                let took = sent.elapsed();
                 self.pump(50);
                 SetCursorPos(was.x, was.y).unwrap();
+                took
             }
         }
     }
@@ -2296,7 +2311,7 @@ mod tests {
         // that is one edit, and the click comes right after it has begun.
         const DIGITS: &str = "0123456789";
         let window = fields.window.0 as isize;
-        let (mut stopped, mut waited) = (0, 0);
+        let (mut stopped, mut waited, mut slowest) = (0, 0, std::time::Duration::ZERO);
         for round in 0..20u64 {
             fields.clear();
             hold();
@@ -2321,7 +2336,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(round));
             }
             let before = WAITS.load(Ordering::SeqCst);
-            fields.click(1);
+            slowest = slowest.max(fields.click(1));
             waited += u32::from(WAITS.load(Ordering::SeqCst) > before);
             stopped += u32::from(!sender.join().unwrap());
             fields.key(b);
@@ -2331,7 +2346,7 @@ mod tests {
             assert!(DIGITS.starts_with(digits) && (!one_edit || digits == DIGITS), "round {round}: {first:?}");
             assert_eq!(fields.text(1), "b", "round {round}");
         }
-        println!("{waited} clicks waited for a key, {stopped} stopped the typing");
+        println!("{waited} clicks waited for a key, {stopped} stopped the typing, the slowest arrived after {slowest:?}");
         assert!(waited > 0, "no click came while a key went in");
         assert!(stopped > 0, "no click came between two keys");
     }
