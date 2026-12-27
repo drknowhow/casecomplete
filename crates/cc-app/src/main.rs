@@ -920,8 +920,9 @@ impl App {
     }
 
     /// Whether the field has what the shadow holds, so that text goes in where it was offered.
-    /// One that lags gets a moment to catch up. Err says what is in the way.
-    fn field_agrees(&mut self, steady: desk::GoOn) -> Result<(), &'static str> {
+    /// One that lags gets a moment to catch up. Ok(true) when it has been seen that every key
+    /// typed is in the field. Err says what is in the way.
+    fn field_agrees(&mut self, steady: desk::GoOn) -> Result<bool, &'static str> {
         use fixgate::Tail::*;
         let until = self.desk.now() + FIELD_LAGS;
         loop {
@@ -931,6 +932,7 @@ impl App {
             if !self.same_field() {
                 return Err("field");
             }
+            let is_read = field.is_some();
             let tail = match field {
                 Some(field) => self.compare(&field, true),
                 // It gave its text before, so what is in it now is not known.
@@ -938,8 +940,8 @@ impl App {
                 None => Same,
             };
             match tail {
-                Same => return if behind { Err("line") } else { Ok(()) },
-                SpacesDue if self.hides_spaces => return if behind { Err("line") } else { Ok(()) },
+                Same => return if behind { Err("line") } else { Ok(is_read) },
+                SpacesDue if self.hides_spaces => return if behind { Err("line") } else { Ok(false) },
                 SpaceAdded | Different => return Err("text"),
                 SpacesDue | Behind if self.desk.now() >= until => return Err("text"),
                 SpacesDue | Behind => {}
@@ -1352,12 +1354,11 @@ impl App {
 
     /// Tells, while keys go in, whether the caret can still be where it was after the last event
     /// handled: no key or click has reached an app since, the same window is in front, the focus
-    /// is in the control where it is now, and no Alt or Win is held. Clicks and shortcuts go
-    /// through while text keys are held.
+    /// is in `control`, and no Alt or Win is held. Clicks and shortcuts go through while text
+    /// keys are held.
     /// The answer holds for as long as the turn it returns lasts.
-    fn steady<'s>(&self, swallow: &'s SwallowState) -> impl Fn() -> Option<Turn<'s>> + 's {
+    fn steady<'s>(&self, swallow: &'s SwallowState, control: isize) -> impl Fn() -> Option<Turn<'s>> + 's {
         let (desk, applied, window) = (self.desk.clone(), self.applied, self.last_window);
-        let control = desk.focused_control();
         move || {
             let turn = swallow.turn();
             swallow.keep_hold();
@@ -1401,7 +1402,8 @@ impl App {
         // A key that reached the app after the Tab, or another window in front, would put the
         // text in the wrong place.
         let swallow = self.swallow.clone();
-        let steady = self.steady(&swallow);
+        let control = self.desk.focused_control();
+        let steady = self.steady(&swallow, control);
         if steady().is_none() || !swallow.begin_capture(self.applied) {
             log::debug!("completion not inserted: typed ahead of it");
             self.trace.say("hidden", &self.last_exe, 0, self.hides);
@@ -1411,24 +1413,27 @@ impl App {
             return true;
         }
         // The page may have changed the text, or moved the focus or the caret.
-        if let Err(why) = self.field_agrees(&steady) {
-            log::info!("completion not inserted: the {why} is not what it was offered for");
-            self.trace.say("hidden", &self.last_exe, 0, why);
-            self.end_capture();
-            self.hides = "other";
-            if why == "field" {
-                self.leave_field();
+        let all_in = match self.field_agrees(&steady) {
+            Ok(all_in) => all_in,
+            Err(why) => {
+                log::info!("completion not inserted: the {why} is not what it was offered for");
+                self.trace.say("hidden", &self.last_exe, 0, why);
+                self.end_capture();
+                self.hides = "other";
+                if why == "field" {
+                    self.leave_field();
+                }
+                self.resync_soon();
+                return true;
             }
-            self.resync_soon();
-            return true;
-        }
+        };
         let end = if whole { seen } else { cc_hook::next_word(&self.ghost[..seen]) };
         let rest = self.ghost.split_off(end);
         let text = std::mem::replace(&mut self.ghost, rest);
         log::debug!("inject {} characters", text.chars().count());
         let how = accept_mode();
         let gap = if matches!(how, How::Keys) { self.key_gap() } else { Duration::ZERO };
-        let put = if gap.is_zero() { None } else { self.desk.put("", &text, &steady) };
+        let put = if gap.is_zero() || !all_in { None } else { self.desk.put(control, &text, &steady) };
         let result = match put {
             Some(put) => Ok(put == Put::In),
             None => self.desk.type_text(&text, how, gap, &steady),
@@ -1743,7 +1748,7 @@ impl App {
         let del = delete.chars().count();
         let passed = self.applied;
         let swallow = self.swallow.clone();
-        let steady = self.steady(&swallow);
+        let steady = self.steady(&swallow, self.desk.focused_control());
         // Ctrl, Alt or Win held would turn Backspace into delete-word or a shortcut. Ctrl+Alt+Z
         // (revert) is usually still being released here, so give the modifiers a moment.
         let wait_until = self.desk.now() + Duration::from_millis(500);
@@ -1778,7 +1783,7 @@ impl App {
             self.resync_soon();
             return false;
         }
-        let result = self.type_edit(delete, typed, &steady);
+        let result = self.type_edit(del, typed, &steady);
         self.end_capture();
         self.settles = self.desk.now() + inject_settle(del + typed.chars().count());
         match result {
@@ -1812,22 +1817,12 @@ impl App {
         true
     }
 
-    /// Deletes `delete`, which stands right before the caret, and types `typed`, for as long as
-    /// `steady` says so. Some(n) when it was stopped after n Backspaces, 0 being before anything
-    /// changed.
-    fn type_edit<'t>(&self, delete: &str, typed: &str, steady: desk::GoOn<'_, 't>) -> anyhow::Result<Option<usize>> {
-        let del = delete.chars().count();
+    /// Presses Backspace `del` times and types `typed`, for as long as `steady` says so.
+    /// Some(n) when it was stopped after n Backspaces, 0 being before anything changed.
+    fn type_edit<'t>(&self, del: usize, typed: &str, steady: desk::GoOn<'_, 't>) -> anyhow::Result<Option<usize>> {
         let mode = fix_inject_mode();
-        if mode == "keys" {
-            if self.key_gap().is_zero() {
-                return self.desk.retype(del, typed, steady);
-            }
-            match self.desk.put(delete, typed, steady) {
-                Some(Put::In) => return Ok(None),
-                Some(Put::NotIn) => return Ok(Some(0)),
-                Some(Put::Unsure) => return Ok(Some(del.max(1))),
-                None => {}
-            }
+        if mode == "keys" && self.key_gap().is_zero() {
+            return self.desk.retype(del, typed, steady);
         }
         let gap = Duration::from_millis(fix_key_gap_ms());
         let deleted = self.desk.backspace(del, if mode == "fast" { Duration::ZERO } else { gap }, steady)?;

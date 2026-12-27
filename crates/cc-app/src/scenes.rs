@@ -139,7 +139,7 @@ struct Sim {
     knows: Cell<&'static str>,
     slow: Cell<bool>,
     /// What went in without keys, and what the app is told about it.
-    put_in: RefCell<Vec<(String, String)>>,
+    put_in: RefCell<Vec<String>>,
     put_ends: Cell<Put>,
     meanwhile: RefCell<VecDeque<(When, Happening)>>,
 }
@@ -355,21 +355,17 @@ impl Desk for Sim {
         }
         Ok(None)
     }
-    fn put<'t>(&self, delete: &str, text: &str, go_on: GoOn<'_, 't>) -> Option<Put> {
-        if !self.fields.borrow()[self.focus.get()].takes_text {
-            return None;
-        }
+    fn put<'t>(&self, control: isize, text: &str, go_on: GoOn<'_, 't>) -> Option<Put> {
+        let at = self.fields.borrow().iter().position(|f| f.control == control && f.takes_text)?;
         let Some(turn) = go_on() else { return Some(Put::NotIn) };
+        assert_eq!(self.lag.get(), 0, "it overtakes a key");
         let ends = self.put_ends.get();
         self.send(turn, || {
-            let field = &mut self.fields.borrow_mut()[self.focus.get()];
-            assert!(field.text.ends_with(delete), "{:?} has no {delete:?} at its end", field.text);
             if ends == Put::In {
-                field.text.truncate(field.text.len() - delete.len());
-                field.text.push_str(text);
+                self.fields.borrow_mut()[at].text.push_str(text);
             }
         });
-        self.put_in.borrow_mut().push((delete.into(), text.into()));
+        self.put_in.borrow_mut().push(text.into());
         self.happens(When::Typed);
         Some(ends)
     }
@@ -737,24 +733,44 @@ fn another_window_or_control_that_gets_the_focus_during_a_slow_fix_stops_it() {
 }
 
 #[test]
-fn notepad_gets_a_fix_and_a_word_without_keys() {
+fn notepad_gets_a_word_without_keys_and_a_fix_with_them() {
+    let word = |s: &mut Scene| {
+        s.sim.knows.set("the quick brown fox");
+        s.types("the ");
+        s.wait(400);
+        s.types("quick ");
+        s.wait(400);
+        assert_eq!(s.ghost().as_deref(), Some("brown"));
+    };
     let mut s = scene(vec![new_notepad()]);
-    s.types("so thhe ");
-    s.wait(300);
-    assert_eq!(s.sim.text(0), "so the ");
-    s.press(CtrlAlt(Z));
-    s.wait(300);
-    assert_eq!(s.sim.text(0), "so thhe ", "and the undo of it");
-    let mut s = scene(vec![new_notepad()]);
-    s.sim.knows.set("the quick brown fox");
-    s.types("the quick ");
-    s.wait(400);
+    word(&mut s);
     s.press(Plain(TAB));
     s.wait(400);
-    s.types(" f");
-    assert_eq!(s.sim.text(0), "the quick brown f");
-    let put_in = s.sim.put_in.borrow();
-    assert!(matches!(&put_in[..], [(none, word)] if none.is_empty() && word.trim() == "brown"), "{put_in:?}");
+    s.types(" andd ");
+    s.wait(300);
+    assert_eq!(s.sim.text(0), "the quick brown and ");
+    assert_eq!(*s.sim.put_in.borrow(), ["brown"]);
+    // It would overtake a key that has not arrived. The field catches up, or says nothing.
+    for readable in [true, false] {
+        let mut s = scene(vec![Field { readable, ..new_notepad() }]);
+        word(&mut s);
+        if readable {
+            s.sim.lag.set(1);
+            s.meanwhile(When::Sleep, |sim| sim.lag.set(0));
+        }
+        s.press(Plain(TAB));
+        s.wait(400);
+        assert_eq!((s.sim.text(0).as_str(), s.sim.put_in.borrow().len()), ("the quick brown", usize::from(readable)));
+    }
+    // One that never gives the space at its end can't show that it is there. And other apps get
+    // the same keys as always.
+    for field in [Field { hides_spaces: true, ..new_notepad() }, Field { takes_text: true, ..editor() }] {
+        let mut s = scene(vec![field]);
+        word(&mut s);
+        s.press(Plain(TAB));
+        s.wait(400);
+        assert_eq!((s.sim.text(0).as_str(), s.sim.put_in.borrow().len()), ("the quick brown", 0));
+    }
 }
 
 #[test]
@@ -762,20 +778,15 @@ fn what_did_not_go_into_notepad_is_not_taken_for_text() {
     for ends in [Put::NotIn, Put::Unsure] {
         let mut s = scene(vec![new_notepad()]);
         s.sim.put_ends.set(ends);
-        s.types("so thhe ");
-        s.wait(600);
-        assert_eq!((s.sim.text(0).as_str(), s.app.shadow.text()), ("so thhe ", "so thhe "), "{ends:?}");
-        s.sim.put_ends.set(Put::In);
-        s.types("andd ");
-        s.wait(300);
-        assert_eq!(s.sim.text(0), "so thhe and ", "{ends:?}: and fixing goes on");
-        let mut s = scene(vec![new_notepad()]);
-        s.sim.put_ends.set(ends);
         s.sim.knows.set("the quick brown fox");
         s.types("the quick ");
         s.wait(400);
         s.press(Plain(TAB));
         assert!(s.sim.put_in.borrow().len() == 1 && !s.app.shadow.text().contains("brown"), "{ends:?}");
+        s.wait(600);
+        s.types("andd ");
+        s.wait(300);
+        assert_eq!(s.sim.text(0), "the quick and ", "{ends:?}: and it goes on");
     }
 }
 
