@@ -9,7 +9,7 @@
 //! - `text_before_caret(max)`: TextPattern selection range (collapsed) moved back up to
 //!   `max` chars, text read. None when the control has no TextPattern.
 //! - `focus_info`: focused window's process exe name, whether the control is a password
-//!   field (UIA IsPassword) and editable (ValuePattern not read-only / Edit|Document type).
+//!   field (UIA IsPassword) and editable (see `editable`).
 //! - `font_at_caret`: FontName + FontSize text attributes at the caret, if exposed.
 //! - Every call must be bounded (well under 20 ms); if UIA hangs on an app, return None.
 //!
@@ -54,11 +54,11 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
-    IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTextRange,
+    IUIAutomationTextEditPattern, IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTextRange,
     IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
     TextUnit_Character, UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_FontNameAttributeId,
-    UIA_FontSizeAttributeId, UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId,
-    UIA_E_TIMEOUT, UIA_PATTERN_ID,
+    UIA_FontSizeAttributeId, UIA_TextEditPatternId, UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId,
+    UIA_CONTROLTYPE_ID, UIA_E_TIMEOUT, UIA_PATTERN_ID,
 };
 use windows::Win32::UI::HiDpi::{
     GetAwarenessFromDpiAwarenessContext, GetDpiForMonitor, GetDpiForWindow,
@@ -218,13 +218,17 @@ pub fn focus_info() -> Option<FocusInfo> {
                 .filter(|h| !h.0.is_null())
                 .unwrap_or(fg);
 
-            let is_editable = (ct == UIA_EditControlTypeId || ct == UIA_DocumentControlTypeId)
-                && match pattern::<IUIAutomationValuePattern>(&el, UIA_ValuePatternId, "ValuePattern") {
-                    Ok(Some(vp)) => ok("ValuePattern.CurrentIsReadOnly", vp.CurrentIsReadOnly())
-                        .is_some_and(|ro| !ro.as_bool()),
-                    Ok(None) => true,
-                    Err(()) => false,
-                };
+            let is_editable = editable(
+                ct,
+                || match pattern::<IUIAutomationValuePattern>(&el, UIA_ValuePatternId, "ValuePattern")? {
+                    Some(vp) => ok("ValuePattern.CurrentIsReadOnly", vp.CurrentIsReadOnly()).map(|ro| Some(ro.as_bool())).ok_or(()),
+                    None => Ok(None),
+                },
+                || {
+                    let edits = pattern::<IUIAutomationTextEditPattern>(&el, UIA_TextEditPatternId, "TextEditPattern")?;
+                    Ok(edits.is_some())
+                },
+            );
 
             // UWP apps: the frame window belongs to ApplicationFrameHost; the element knows
             // the real process.
@@ -262,6 +266,23 @@ pub fn focus_info() -> Option<FocusInfo> {
             }
         })
     }
+}
+
+/// Whether an element of the type `ct` is a field to type text into. `read_only` is what its
+/// ValuePattern says, None when it has none; `edits_text` whether it has a TextEditPattern. Err
+/// stands for no answer, which counts as no field.
+/// A browser gives a rich text field the type its tag or role would have without it, which is a
+/// group for a bare `<div contenteditable>`. The TextEditPattern tells it from other groups. One
+/// with a value besides, such as a number box or a search box with a list, is not taken.
+fn editable(
+    ct: UIA_CONTROLTYPE_ID,
+    read_only: impl FnOnce() -> Result<Option<bool>, ()>,
+    edits_text: impl FnOnce() -> Result<bool, ()>,
+) -> bool {
+    if ct == UIA_EditControlTypeId || ct == UIA_DocumentControlTypeId {
+        return matches!(read_only(), Ok(None | Some(false)));
+    }
+    edits_text() == Ok(true) && read_only() == Ok(None)
 }
 
 /// Caret rectangle in physical screen pixels: `x,y` = top-left of the caret, `h` = line
@@ -785,6 +806,36 @@ mod tests {
         assert!(!is_real_char("\r"));
         assert!(!is_real_char("\r\n"));
         assert!(!is_real_char(""));
+    }
+
+    #[test]
+    fn a_rich_text_field_is_one_to_type_into_whatever_its_type() {
+        use windows::Win32::UI::Accessibility::{
+            UIA_ButtonControlTypeId, UIA_ComboBoxControlTypeId, UIA_GroupControlTypeId, UIA_TextControlTypeId,
+            UIA_SpinnerControlTypeId,
+        };
+        let (edit, document, group) = (UIA_EditControlTypeId, UIA_DocumentControlTypeId, UIA_GroupControlTypeId);
+        // What Chrome 159 answers: the type, read-only by its ValuePattern, TextEditPattern.
+        for (what, ct, read_only, edits, expected) in [
+            ("textarea", edit, Some(false), true, true),
+            ("textarea, read-only", edit, Some(true), true, false),
+            ("date", edit, Some(false), false, true),
+            ("rich text with the role of a text box", edit, Some(false), true, true),
+            ("rich text", group, None, true, true),
+            ("rich text in a heading", UIA_TextControlTypeId, None, true, true),
+            ("rich text with the role of a document", document, None, true, true),
+            ("a page", document, Some(true), true, false),
+            ("a page to write on", document, Some(false), true, true),
+            ("other groups", group, None, false, false),
+            ("button", UIA_ButtonControlTypeId, None, false, false),
+            ("number", UIA_SpinnerControlTypeId, Some(false), true, false),
+            ("select", UIA_ComboBoxControlTypeId, Some(false), false, false),
+        ] {
+            assert_eq!(editable(ct, || Ok(read_only), || Ok(edits)), expected, "{what}");
+        }
+        assert!(!editable(edit, || Err(()), || Ok(true)), "no answer");
+        assert!(!editable(group, || Err(()), || Ok(true)), "no answer");
+        assert!(!editable(group, || Ok(None), || Err(())), "no answer");
     }
 
     #[test]
