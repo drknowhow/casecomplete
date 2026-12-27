@@ -52,7 +52,7 @@ fn main() -> anyhow::Result<()> {
                     continue;
                 }
                 let since = std::time::Instant::now();
-                let top = rt.block_on(client.next_tokens(word::window(before), NEXT_TOKENS))?;
+                let top = rt.block_on(client.next_tokens(word::window(before, false), NEXT_TOKENS))?;
                 asked.push(since.elapsed().as_secs_f32() * 1000.0);
                 let letters: Vec<usize> = truth.char_indices().map(|(at, _)| at).collect();
                 // What is offered with each letter, from the same answer.

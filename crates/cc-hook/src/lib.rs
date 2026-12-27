@@ -116,11 +116,11 @@ pub enum HookEvent {
 }
 
 impl HookEvent {
-    /// Nothing reached the app and nothing is held: the wheel, or a key taken for what is on
-    /// show. Counted in [`Seen::aside`].
+    /// Nothing reached the app and no text is held: the wheel, or a key that is ours. Counted in
+    /// [`Seen::aside`].
     pub fn is_aside(&self) -> bool {
         use HookEvent::*;
-        matches!(self, Wheel | Sentence) || matches!(self, Tab(n) | CtrlTab(n) | Esc(n) if *n != 0)
+        matches!(self, Wheel | Sentence | RevertRequested) || matches!(self, Tab(n) | CtrlTab(n) | Esc(n) if *n != 0)
     }
 }
 
@@ -159,20 +159,21 @@ impl Field {
             Some(left) => self.left = left.into(),
             None => self.left.clear(),
         }
-        // It may have sent a message or moved the focus.
-        self.asks &= c != '\n';
+        // Enter may have sent a message or moved the focus, and Backspace have emptied the field.
+        self.asks &= !matches!(c, '\n' | '\u{8}');
     }
     /// The caret or the focus may be elsewhere.
     fn leave(&mut self) {
         self.left.clear();
         self.asks = false;
     }
-    /// `ev` was taken from the app.
+    /// `ev` ([`HookEvent::is_aside`]) happened.
     fn take(&mut self, ev: &HookEvent) {
         self.aside += 1;
         match ev {
             HookEvent::CtrlTab(_) => drop(self.left.drain(..next_word(&self.left))),
-            HookEvent::Sentence => {}
+            // It takes the place of a word. A sentence that is on show stays.
+            HookEvent::Sentence if self.sentence => {}
             _ => self.left.clear(),
         }
     }
@@ -940,7 +941,7 @@ impl Router {
         if repeats && !altgr_z {
             return true;
         }
-        let (ev, swallow) = {
+        let (ev, swallow, undo) = {
             let mut field = state.field();
             let ours = if here {
                 Ours {
@@ -954,12 +955,14 @@ impl Router {
                 Ours::default()
             };
             let (ev, swallow) = decide(&p, ours);
-            if ev.is_aside() {
+            // With AltGr it may still be a letter.
+            let undo = ev == HookEvent::RevertRequested;
+            if swallow && !undo {
                 field.take(&ev);
             }
-            (ev, swallow)
+            (ev, swallow, undo)
         };
-        if ev.is_aside() {
+        if swallow && !undo {
             self.taken_down.set(p.vk);
             state.withdraw_undo();
             (self.report)(state.passed(), ev);
@@ -971,10 +974,11 @@ impl Router {
             Typed::Nothing
         };
         if matches!(typed, Typed::Nothing) {
-            if swallow {
+            if undo {
                 if altgr_z {
                     self.taken_down.set(p.vk);
                 }
+                state.field().take(&ev);
                 state.hold_for_undo();
                 (self.report)(state.passed(), ev);
                 return true;
@@ -2417,19 +2421,32 @@ mod tests {
         assert!(again(ctrl_tab) && !again(ctrl_tab), "that was all");
         r.swallow.shows(9, false, "brown");
         assert!(again(press(vk::ESCAPE, 0)) && !again(press(vk::TAB, 0)), "put away");
-        r.swallow.shows(10, false, " ");
+        for (sentence, stays) in [(false, false), (true, true)] {
+            r.swallow.shows(10, sentence, "brown fox");
+            assert!(r.swallow.take_sentence_key(r.swallow.seen()));
+            assert!(again(altgr(vk::RIGHT)));
+            assert_eq!(again(press(vk::TAB, 0)), stays, "after the sentence key, sentence: {sentence}");
+        }
+        r.swallow.shows(11, false, "brown");
+        r.swallow.offer_undo(1000);
+        assert!(again(press(vk::BACK, 0)) && !again(press(vk::TAB, 0)), "after an undo");
+        r.swallow.shows(12, false, " ");
         assert!(!again(press(vk::TAB, 0)), "nothing to be seen");
     }
 
     #[test]
     fn what_the_keys_are_for_is_not_set_from_an_old_state() {
-        let does: [fn(&Rig); 6] = [
+        let does: [fn(&Rig); 7] = [
             |r| { r.key('x'); },
             |r| assert!(r.swallow.begin_capture(0) && r.key('x')),
             |r| r.router.wheel(),
             |r| r.router.click(HERE),
             |r| { r.plain(press(vk::TAB, 0)); },
             |r| { r.plain(altgr(vk::RIGHT)); },
+            |r| {
+                r.swallow.offer_undo(1000);
+                assert!(r.plain(press(vk::BACK, 0)));
+            },
         ];
         for (n, act) in does.into_iter().enumerate() {
             let r = rig();
@@ -2446,18 +2463,18 @@ mod tests {
     #[test]
     fn a_sentence_can_be_asked_for_until_the_caret_may_be_elsewhere() {
         type Act = (&'static str, fn(&Rig));
-        let away: [Act; 7] = [
+        let away: [Act; 8] = [
             ("click", |r| r.router.click(HERE)),
             ("another program's key", |r| r.router.foreign(0x41)),
             ("Tab", |r| { r.plain(press(vk::TAB, 0)); }),
             ("Enter", |r| { r.plain(press(vk::RETURN, 0)); }),
+            ("Backspace", |r| { r.plain(press(vk::BACK, 0)); }),
             ("Home", |r| { r.plain(press(vk::HOME, 0)); }),
             ("Ctrl+L", |r| { r.plain(Press { ctrl: true, ..press(0x4C, 0) }); }),
             ("a letter in another window", |r| { r.router.press(Press { window: ELSEWHERE, ..press(0x41, 0) }, || false, || Typed::Text('y'.into())); }),
         ];
-        let stays: [Act; 5] = [
+        let stays: [Act; 4] = [
             ("a letter", |r| { r.key('x'); }),
-            ("Backspace", |r| { r.plain(press(vk::BACK, 0)); }),
             ("Ctrl", |r| { r.plain(press(vk::CONTROL, 0)); }),
             ("the wheel", |r| r.router.wheel()),
             ("the key itself", |r| {

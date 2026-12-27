@@ -12,6 +12,9 @@ const UNSEEN_PER_LETTER: f32 = 0.1;
 /// `STEP` at a time: while it stays, the server has all but the last word read already.
 const LONGEST: usize = 1200;
 const STEP: usize = 400;
+/// So much more is known of the text before what is sent, in characters: a secret at the start
+/// of that may have its label in there.
+pub const MARGIN: usize = 200;
 
 /// The text before the caret, cut for a question about the word at the caret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,16 +47,22 @@ pub fn cut(text: &str, after_taken: bool) -> Option<Cut<'_>> {
     Some(Cut { before, typed, space_due: false, glued })
 }
 
-/// The last part of `text`, as much of it as is worth sending to the model.
-pub fn window(text: &str) -> &str {
-    let len = text.chars().count();
-    if len <= LONGEST {
+/// The last part of `text`, as much of it as is worth sending to the model. It begins with a
+/// whole word. `cut`: `text` is itself only the end of a longer one.
+pub fn window(text: &str, cut: bool) -> &str {
+    let over = text.chars().count().saturating_sub(LONGEST).div_ceil(STEP) * STEP;
+    let skip = over.max(if cut { MARGIN } else { 0 });
+    if skip == 0 {
         return text;
     }
-    let skip = (len - LONGEST).div_ceil(STEP) * STEP;
-    let from = text.char_indices().nth(skip).map_or(0, |(at, _)| at);
-    let word = text[from..].find(char::is_whitespace).map_or(from, |at| from + at);
-    text[word..].trim_start()
+    let left = text.char_indices().nth(skip).map_or("", |(at, _)| &text[at..]);
+    left.find(char::is_whitespace).map_or("", |at| left[at..].trim_start())
+}
+
+/// The part of `text` that is looked through for secrets before some of it is sent.
+pub fn searched(text: &str) -> &str {
+    let skip = text.chars().count().saturating_sub(LONGEST + MARGIN);
+    text.char_indices().nth(skip).map_or(text, |(at, _)| &text[at..])
 }
 
 #[derive(Debug, PartialEq)]
@@ -154,6 +163,7 @@ mod tests {
     #[test]
     fn a_long_text_keeps_its_start_while_a_word_is_typed() {
         let text = "seven letters and so on ".repeat(80);
+        let window = |text| super::window(text, false);
         let long = window(&text);
         assert!((LONGEST - STEP - 10..=LONGEST).contains(&long.chars().count()), "{}", long.len());
         assert!(text.ends_with(long) && !long.starts_with(' '));
@@ -164,7 +174,22 @@ mod tests {
         let accents = "\u{e9}t\u{e9} ".repeat(500);
         assert!(accents.ends_with(window(&accents)));
         let one_word = "\u{e9}".repeat(1500);
-        assert!(one_word.ends_with(window(&one_word)));
+        assert_eq!(window(&one_word), "", "a part of a word is not sent");
+    }
+
+    #[test]
+    fn what_is_sent_is_searched_with_a_margin_before_it() {
+        for n in [0, 100, 201, 900, 1199, 1201, 1450, 2000] {
+            let text = "\u{e9}t\u{e9} ".repeat(500).chars().take(n).collect::<String>();
+            for cut in [false, true] {
+                let (sent, searched) = (window(&text, cut), searched(&text));
+                assert!(text.ends_with(searched) && searched.ends_with(sent), "{n}");
+                let before = searched.chars().count() - sent.chars().count();
+                let whole = !cut && searched.len() == text.len() && sent.len() == text.len();
+                assert!(whole || sent.is_empty() || before >= MARGIN, "{n} {cut}: {before}");
+            }
+        }
+        assert_eq!(window("short", true), "");
     }
 
     #[test]

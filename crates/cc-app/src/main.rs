@@ -65,7 +65,11 @@ const LOOK_AGAIN_AFTER: Duration = Duration::from_millis(20);
 const CARET_LOOKS: [Duration; 2] = [KEY_LANDS, Duration::from_millis(120)];
 /// Length of a sentence in tokens, at most.
 const N_PREDICT: u32 = 24;
-const CONTEXT_CHARS: usize = 800;
+/// So much of a field's text is read, in characters. The first `word::MARGIN` of a longer one
+/// are only looked through for secrets.
+const CONTEXT_CHARS: usize = 800 + word::MARGIN;
+/// While the model takes longer than this to answer, the page may have changed the text.
+const LOOK_HOLDS: Duration = Duration::from_millis(50);
 /// How far behind the caret the line is looked at.
 const BEHIND_CHARS: usize = 200;
 const REVERT_WINDOW_MS: u64 = 3000;
@@ -326,9 +330,19 @@ struct App {
     arrived: Instant,
     /// The same of the last key or click that is no Ctrl, Shift or the like.
     pressed: Instant,
-    /// The count of keys (`applied`) at the last look that found the shadow right, and whether
-    /// that was so but for the spaces at the end.
-    looked: Option<(u64, fixgate::Tail)>,
+    /// The count of keys (`applied`) at the last look that found the shadow right, and when that
+    /// was.
+    looked: Option<(u64, Instant)>,
+    /// The field is one that text may go into, the shadow has its text, and nothing stands
+    /// behind the caret on its line. As of the last look, as long as only text was typed since.
+    fits: bool,
+    /// The field is to be looked at then: Enter may have emptied it, or moved the focus.
+    verify_at: Option<Instant>,
+    /// The last look missed the space that was typed last.
+    space_due: bool,
+    /// This field never gives a space at its end: one that a look missed was there once a letter
+    /// had been typed behind it.
+    hides_spaces: bool,
     /// Not before then is a field that lags read again.
     look_again: Instant,
     swallow: Arc<SwallowState>,
@@ -345,8 +359,6 @@ struct App {
     /// How fixes landed per app (`Store::landing`), cached; refreshed with each check.
     landing: HashMap<String, Landing>,
     in_terminal: bool,
-    /// The last look at the focus found a field that text may go into (`field_allowed`).
-    may_write: bool,
     /// Apps that need a gap between the keys sent to them (`BURSTS_FAIL_EXES`).
     bursts_fail: HashSet<String>,
 }
@@ -380,6 +392,10 @@ impl App {
             arrived: desk.now(),
             pressed: desk.now(),
             looked: None,
+            fits: false,
+            verify_at: None,
+            space_due: false,
+            hides_spaces: false,
             look_again: desk.now(),
             desk,
             policy: Policy::load(&profile.join("privacy.toml")),
@@ -455,7 +471,6 @@ impl App {
             text_hwnd: 0,
             landing: HashMap::new(),
             in_terminal: false,
-            may_write: false,
             bursts_fail: BURSTS_FAIL_EXES.iter().map(|exe| exe.to_string()).collect(),
         }
     }
@@ -724,6 +739,7 @@ impl App {
                 self.resync_at = Some(self.desk.now() + Duration::from_millis(50));
             } else {
                 self.take_text(&fixgate::field_text(&t));
+                self.fits = !self.is_text_behind();
             }
         }
     }
@@ -734,6 +750,8 @@ impl App {
         self.shadow.reset_unknown();
         self.all_of_it = false;
         self.looked = None;
+        self.fits = false;
+        self.space_due = false;
         self.word_taken = false;
         self.put_away = false;
         self.fix_check = None;
@@ -757,6 +775,8 @@ impl App {
         self.swallow.leave_sentence_key();
         self.stop_looking();
         self.looked = None;
+        self.fits = false;
+        self.hides_spaces = false;
         if let Some((_, _, cancel)) = self.ahead.take() {
             cancel.cancel();
         }
@@ -811,9 +831,23 @@ impl App {
     /// it also takes the field's text as the shadow: there may be more of it than was typed
     /// here, and the app may have changed a letter.
     fn look_at_field(&mut self, adopt: bool) -> Look {
-        if self.looked_since_the_last_key().is_some() {
+        if self.looked.is_some_and(|(applied, _)| applied == self.applied) {
             return Look::Fits;
         }
+        let look = self.compare_with_field(adopt);
+        match look {
+            Look::Fits => {
+                self.looked = Some((self.applied, self.desk.now()));
+                self.fits = !self.is_text_behind();
+            }
+            Look::No => self.fits = false,
+            Look::Lags => {}
+        }
+        look
+    }
+
+    fn compare_with_field(&mut self, adopt: bool) -> Look {
+        use fixgate::Tail::*;
         let known = self.shadow.text().len();
         if !self.field_allowed() || self.in_terminal {
             return Look::No;
@@ -833,32 +867,42 @@ impl App {
         }
         let field = fixgate::field_text(&field);
         let tail = self.compare(&field, !adopt);
-        if matches!(tail, fixgate::Tail::SpacesDue | fixgate::Tail::Behind) && self.quiet_for() < FIELD_LAGS {
+        let hidden = tail == SpacesDue && self.hides_spaces;
+        let tail = if hidden { Same } else { tail };
+        if matches!(tail, SpacesDue | Behind) && self.quiet_for() < FIELD_LAGS {
             self.look_again = self.desk.now() + LOOK_AGAIN_AFTER;
             return Look::Lags;
-        }
-        if matches!(tail, fixgate::Tail::Behind | fixgate::Tail::Different) {
-            // While a fix is still to be compared with the field, its check decides what to
-            // make of that.
-            if self.fix_check.is_none() {
-                log::debug!("field text differs from the shadow; reading it again");
-                self.resync_soon();
-            }
-            return Look::No;
         }
         // A longer text is not taken again and again, since that would move its start. Nor is one
         // that a fix is still to be compared with: then the two would always agree.
         let all = field.chars().count() < CONTEXT_CHARS;
-        if adopt && tail == fixgate::Tail::Same && self.fix_check.is_none() && (all || !self.shadow.anchored()) {
+        let takes = adopt && !hidden && self.fix_check.is_none() && (all || !self.shadow.anchored());
+        match tail {
+            Same => {
+                let space = self.shadow.text().ends_with(char::is_whitespace);
+                self.hides_spaces |= std::mem::take(&mut self.space_due) && !space;
+            }
+            SpaceAdded if takes => {}
+            // Either the page has taken it out, or this field does not give it. The next letter
+            // will tell.
+            SpacesDue => {
+                self.space_due = true;
+                return Look::No;
+            }
+            SpaceAdded | Behind | Different => {
+                // While a fix is still to be compared with the field, its check decides what to
+                // make of that.
+                if self.fix_check.is_none() {
+                    log::debug!("field text differs from the shadow; reading it again");
+                    self.resync_soon();
+                }
+                return Look::No;
+            }
+        }
+        if takes {
             self.take_text(&field);
         }
-        self.looked = Some((self.applied, tail));
         Look::Fits
-    }
-
-    /// What the last look found, if nothing has reached the app since.
-    fn looked_since_the_last_key(&self) -> Option<fixgate::Tail> {
-        self.looked.filter(|(applied, _)| *applied == self.applied).map(|(_, tail)| tail)
     }
 
     /// Whether the field has what the shadow holds, so that text goes in where it was offered.
@@ -868,6 +912,7 @@ impl App {
         let until = self.desk.now() + FIELD_LAGS;
         loop {
             let field = self.field().text_before_caret(CONTEXT_CHARS).map(|t| fixgate::field_text(&t));
+            let behind = self.is_text_behind();
             // Last, since reading the text can take a while.
             if !self.same_field() {
                 return Err("field");
@@ -878,19 +923,12 @@ impl App {
                 None if self.text_hwnd == self.last_hwnd => Behind,
                 None => Same,
             };
-            let late = self.desk.now() >= until;
             match tail {
-                Same => return Ok(()),
-                // Either this field never gives them, or the page has taken them out.
-                SpacesDue => match self.looked_since_the_last_key() {
-                    Some(SpacesDue) => return Ok(()),
-                    Some(_) if late => return Err("text"),
-                    None if late => return Ok(()),
-                    _ => {}
-                },
-                Different => return Err("text"),
-                Behind if late => return Err("text"),
-                Behind => {}
+                Same => return if behind { Err("line") } else { Ok(()) },
+                SpacesDue if self.hides_spaces => return if behind { Err("line") } else { Ok(()) },
+                SpaceAdded | Different => return Err("text"),
+                SpacesDue | Behind if self.desk.now() >= until => return Err("text"),
+                SpacesDue | Behind => {}
             }
             self.swallow.keep_hold();
             self.desk.sleep(LOOK_AGAIN_AFTER);
@@ -900,16 +938,9 @@ impl App {
         }
     }
 
-    /// Whether text may be typed into the focused field: an editable one, not a password, in an
-    /// app that the privacy settings allow.
-    fn field_allowed(&mut self) -> bool {
-        self.may_write = self.is_field_allowed();
-        self.may_write
-    }
-
     /// Lets Ctrl+Alt+Right ask for a sentence where there is a text to go on from.
     fn offer_sentence_key(&mut self) {
-        let here = self.may_write && self.active() && self.engine_ready && !self.in_terminal && self.resync_at.is_none();
+        let here = self.fits && self.active() && self.engine_ready && !self.in_terminal;
         if here && !self.shadow.text().trim().is_empty() {
             self.swallow.take_sentence_key(self.seen());
         } else {
@@ -922,7 +953,9 @@ impl App {
         Seen { passed: self.applied, captured: self.captured_seen, aside: self.aside }
     }
 
-    fn is_field_allowed(&mut self) -> bool {
+    /// Whether text may be typed into the focused field: an editable one, not a password, in an
+    /// app that the privacy settings allow.
+    fn field_allowed(&mut self) -> bool {
         match self.field().focus_info() {
             Some(fi) => {
                 if !self.active() {
@@ -994,6 +1027,7 @@ impl App {
                 Some(Some(Err(_))) | None => self.wants_sentence.then(Vec::new),
             };
             if let Some(top) = top {
+                self.looked = self.looked.filter(|(_, at)| self.since(*at) < LOOK_HOLDS);
                 match self.look_at_field(false) {
                     Look::Lags => return,
                     Look::Fits => self.offer_from(&top),
@@ -1023,10 +1057,10 @@ impl App {
         let cut = word::cut(text, self.word_taken);
         let found = cut.as_ref().and_then(|cut| word::find(top, cut, |w| self.checker.is_word(w, &self.dict)));
         let good = found.as_ref().is_some_and(|f| f.is_worth_a_tab() && f.confidence >= self.word_conf);
-        if (!good && !sentence) || privacy::sensitive(word::window(text)).is_some() {
+        if (!good && !sentence) || privacy::sensitive(word::searched(text)).is_some() {
             return;
         }
-        if self.is_text_behind() {
+        if !self.fits {
             self.trace.say("withheld", &self.last_exe, 0, "text behind the caret");
             return;
         }
@@ -1035,6 +1069,9 @@ impl App {
         // With a space at its end small models answer with digits.
         let before = format!("{text}{lead}");
         let sent = before.trim_end_matches(' ');
+        if sentence && self.to_send(sent).is_empty() {
+            return;
+        }
         let prompt = match sentence.then(|| self.prompt_for(sent)).transpose() {
             Ok(prompt) => prompt,
             Err(why) => {
@@ -1073,7 +1110,13 @@ impl App {
     /// The text before the word at the caret. None when there is nothing to ask the model about.
     fn before_word(&self) -> Option<String> {
         let before = word::cut(self.shadow.text(), self.word_taken)?.before;
-        (self.engine_ready && !before.trim().is_empty()).then(|| before.to_string())
+        (self.engine_ready && !self.to_send(before).is_empty()).then(|| before.to_string())
+    }
+
+    /// As much of `ctx`, the start of the shadow, as the model is sent.
+    fn to_send<'a>(&self, ctx: &'a str) -> &'a str {
+        let sent = word::window(ctx, self.shadow.anchored() && !self.all_of_it);
+        if sent.trim().is_empty() { "" } else { sent }
     }
 
     /// The model's answer to what may follow the text before the word at the caret; asks it
@@ -1100,13 +1143,13 @@ impl App {
     /// about its word. Err when there may be a secret in it, or in the text that `ctx` is from.
     /// Nothing gets to the model that was not made here.
     fn prompt_for(&self, ctx: &str) -> Result<String, &'static str> {
-        let ctx = word::window(ctx);
+        let ctx = self.to_send(ctx);
         let prompt = if self.style_lines.is_empty() {
             ctx.to_string()
         } else {
             format!("{}\n\n{}", self.style_lines.join("\n"), ctx)
         };
-        let secret = privacy::sensitive(&prompt).or_else(|| privacy::sensitive(word::window(self.shadow.text())));
+        let secret = privacy::sensitive(&prompt).or_else(|| privacy::sensitive(word::searched(self.shadow.text())));
         secret.map_or(Ok(prompt), Err)
     }
 
@@ -1148,7 +1191,7 @@ impl App {
     /// word close to the typo (`fixgate::model_prefers`). With no engine, no text before the
     /// typo to ask about, or one with a secret in it, a rules fix goes in as it is. Never waits.
     fn settle(&mut self, ctx: &str, c: &cc_correct::Candidate, guess: bool) -> Verdict {
-        let asked = if self.engine_ready && !ctx.trim().is_empty() { self.ask_model(ctx).ok() } else { None };
+        let asked = if self.engine_ready && !self.to_send(ctx).is_empty() { self.ask_model(ctx).ok() } else { None };
         let Some(answer) = asked else {
             return if guess { Verdict::Leave("there is no model to ask") } else { Verdict::Type(c.replacement.clone()) };
         };
@@ -2001,7 +2044,7 @@ impl App {
             self.last_fix = None;
             return;
         }
-        if !reached_app && ev.is_aside() && ev != HookEvent::Wheel {
+        if !reached_app && ev.is_aside() && !matches!(ev, HookEvent::Wheel | HookEvent::RevertRequested) {
             // The keys held when it was pressed come before it, and may change what is left of
             // the suggestion.
             self.flush_replay();
@@ -2091,6 +2134,8 @@ impl App {
                 self.cancel_ghost();
                 // It may have sent a message, and the field is about to be emptied.
                 self.pending = false;
+                self.fits = false;
+                self.verify_at = (!self.in_terminal).then(|| self.desk.now() + FIELD_LAGS);
             }
             HookEvent::Tab(picture) | HookEvent::CtrlTab(picture) => {
                 // A Tab the hook let through went to the app, so focus may have moved.
@@ -2452,6 +2497,12 @@ impl App {
             if self.field_allowed() {
                 self.resync();
                 self.pending = pending;
+            }
+        }
+        if self.verify_at.is_some_and(|t| self.desk.now() >= t) && self.settled() && !self.keys_in_flight() {
+            self.verify_at = None;
+            if self.resync_at.is_none() {
+                self.look_at_field(true);
             }
         }
         if self.planned_is_due() && !self.keys_in_flight() {
