@@ -76,28 +76,7 @@ pub fn type_text_slow<G: Turn>(text: &str, gap: Gap, go_on: impl Fn() -> Option<
 /// `backspace` one key at a time with `gap` between keys, for as long as `go_on` says so
 /// before each: `go_on` as in [`type_text_keys`]. Returns how many went in.
 pub fn backspace_slow<G: Turn>(n: usize, gap: Gap, go_on: impl Fn() -> Option<G>) -> anyhow::Result<usize> {
-    let edit = edit_for(gap);
-    for done in 0..n {
-        let Some(turn) = go_on() else { return Ok(done) };
-        send_and_wait(&edit, gap, backspace_inputs(1), turn)?;
-    }
-    Ok(n)
-}
-
-fn edit_for(gap: Gap) -> Option<gap::Edit> {
-    if gap.is_none() { None } else { gap::Edit::in_focus() }
-}
-
-/// Sends `records` in their `turn`, and waits as `gap` says.
-fn send_and_wait(edit: &Option<gap::Edit>, gap: Gap, records: Vec<INPUT>, turn: impl Turn) -> Result<()> {
-    gap.after(
-        || edit.as_ref()?.caret(),
-        || {
-            let sent = send_as_text(records, &turn);
-            drop(turn);
-            sent
-        },
-    )
+    gap::paced(n, gap, gap::Edit::in_focus, go_on, |_, turn| send_as_text(backspace_inputs(1), turn))
 }
 
 /// Types `text` as real key presses (virtual key + scan code under the foreground window's
@@ -193,12 +172,8 @@ fn send_while<G: Turn>(
     go_on: impl Fn() -> Option<G>,
     records: impl Fn(&str) -> Vec<INPUT>,
 ) -> Result<bool> {
-    let edit = edit_for(gap);
-    for burst in bursts {
-        let Some(turn) = go_on() else { return Ok(false) };
-        send_and_wait(&edit, gap, records(burst), turn)?;
-    }
-    Ok(true)
+    let send = |n: usize, turn: &G| send_as_text(records(bursts[n]), turn);
+    Ok(gap::paced(bursts.len(), gap, gap::Edit::in_focus, go_on, send)? == bursts.len())
 }
 
 /// The records of `text` as real key presses, for the layout and the modifiers of now.

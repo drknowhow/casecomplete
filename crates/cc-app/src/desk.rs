@@ -44,6 +44,7 @@ pub trait Desk {
     fn focus_info(&self) -> Option<FocusInfo>;
     fn window_title(&self) -> String;
     fn foreground(&self) -> isize;
+    fn focused_control(&self) -> isize;
     fn text_before_caret(&self, max_chars: usize) -> Option<String>;
     fn text_after_caret(&self, max_chars: usize) -> Option<String>;
     fn caret_rect(&self) -> Option<Rect>;
@@ -106,6 +107,9 @@ impl Desk for Windows {
     }
     fn foreground(&self) -> isize {
         cc_context::foreground()
+    }
+    fn focused_control(&self) -> isize {
+        cc_context::focused_control()
     }
     fn text_before_caret(&self, max_chars: usize) -> Option<String> {
         cc_context::text_before_caret(max_chars)
