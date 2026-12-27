@@ -306,9 +306,19 @@
     const map = {
       kept: ['kept', 'good'], accepted: ['accepted', 'good'], reverted: ['undone', 'warn'],
       overwritten: ['edited', 'warn'], ignored: ['ignored', 'dim'], timeout: ['expired', 'dim'],
+      typed: ['typed by you', 'dim'], unknown: ['unknown', 'dim'],
     };
     const [text, cls] = map[o] || ['pending', 'dim'];
     return `<span class="${cls}">${text}</span>`;
+  }
+
+  // What became of the suggestions shown, in one line.
+  function offersLine(m) {
+    const shown = m.completions_shown || 0;
+    if (!shown) return '';
+    const parts = [['completions_accepted', 'taken'], ['completions_typed', 'typed by you'], ['completions_undone', 'taken and deleted'], ['completions_ignored', 'ignored']];
+    const rest = shown - sum(parts.map(([k]) => ({ n: m[k] || 0 })), 'n');
+    return `<span class="note">Of ${fmt(shown)} shown: ${parts.map(([k, l]) => `${fmt(m[k] || 0)} ${l}`).join(' · ')} · ${fmt(rest)} unknown</span>`;
   }
 
   function eventText(e) {
@@ -424,7 +434,7 @@
     const ctx = d.context;
     return `<div class="title"><h1>Insights<small>${rangeName} · ${fmt(m.events)} events · all local</small></h1>${rangeSeg()}</div>
       ${card('s7', 'Acceptance over time', 'sentences accepted ÷ shown, per day',
-        areaChart(rows, 'Acceptance rate per day'))}
+        areaChart(rows, 'Acceptance rate per day') + offersLine(m))}
       ${card('s5', 'Keystroke to ghost', l.total ? `p50 ${fmt(l.p50_ms)} · p95 ${fmt(l.p95_ms)} ms` : '', histogram(l))}
       ${card('s5', 'By app', 'fixes kept · sentences accepted', appBars(d.apps))}
       ${card('s4', 'What it learned', 'so far', `<div class="kv">

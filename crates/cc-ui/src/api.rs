@@ -195,6 +195,9 @@ fn metrics(ctx: &Ctx, req: &Req) -> Res {
         "suggestions_accepted": m.suggestions_accepted,
         "completions_shown": m.completions_shown,
         "completions_accepted": m.completions_accepted,
+        "completions_typed": m.completions_typed,
+        "completions_undone": m.completions_undone,
+        "completions_ignored": m.completions_ignored,
         "p50_latency_ms": m.p50_latency_ms,
         "p95_latency_ms": m.p95_latency_ms,
     }))

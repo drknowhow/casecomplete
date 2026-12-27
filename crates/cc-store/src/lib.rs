@@ -128,6 +128,10 @@ pub enum Outcome {
     Ignored,
     Overwritten,
     Timeout,
+    /// A completion whose words the user typed instead of taking them.
+    Typed,
+    /// A completion that went away for a reason that says nothing about it.
+    Unknown,
 }
 
 impl Outcome {
@@ -139,6 +143,8 @@ impl Outcome {
             Outcome::Ignored => "ignored",
             Outcome::Overwritten => "overwritten",
             Outcome::Timeout => "timeout",
+            Outcome::Typed => "typed",
+            Outcome::Unknown => "unknown",
         }
     }
 }
@@ -173,12 +179,21 @@ pub struct Metrics {
     pub chars_saved: u64,
     /// Fixes applied automatically.
     pub fixes_auto: u64,
+    /// Automatic fixes that stayed. Neither these nor the reverted ones include a fix whose
+    /// outcome is not known.
+    pub fixes_kept: u64,
     /// Automatic fixes the user reverted.
     pub fixes_reverted: u64,
     /// Suggested fixes (not completions) the user accepted.
     pub suggestions_accepted: u64,
     pub completions_shown: u64,
+    /// Taken, at least in part, and kept.
     pub completions_accepted: u64,
+    /// Not taken, but the user typed the same words.
+    pub completions_typed: u64,
+    /// Taken and deleted again.
+    pub completions_undone: u64,
+    pub completions_ignored: u64,
     /// Nearest-rank percentiles of `latency_ms` over all events in the window.
     pub p50_latency_ms: u32,
     pub p95_latency_ms: u32,
@@ -366,13 +381,13 @@ impl Store {
     /// Set the outcome of an event (and `outcome_ts` to now).
     ///
     /// The first outcome wins, except that `Reverted` and `Overwritten`
-    /// replace a previous `Kept`. Repeating a call is a no-op, and so is an
+    /// replace a previous `Kept` or `Accepted`. Repeating a call is a no-op, and so is an
     /// unknown id.
     pub fn set_outcome(&self, id: i64, outcome: Outcome) -> Result<()> {
         let mut stmt = self.conn.prepare_cached(
             "UPDATE events SET outcome = ?1, outcome_ts = ?2 \
              WHERE id = ?3 AND (outcome IS NULL OR \
-               (outcome = 'kept' AND ?1 IN ('reverted', 'overwritten')))",
+               (outcome IN ('kept', 'accepted') AND ?1 IN ('reverted', 'overwritten')))",
         )?;
         stmt.execute(params![outcome.as_str(), now_ms(), id])?;
         Ok(())
@@ -397,7 +412,12 @@ impl Store {
                COUNT(CASE WHEN source <> 'llm_complete' AND action = 'suggested' \
                           AND outcome = 'accepted' THEN 1 END), \
                COUNT(CASE WHEN source = 'llm_complete' THEN 1 END), \
-               COUNT(CASE WHEN source = 'llm_complete' AND outcome = 'accepted' THEN 1 END) \
+               COUNT(CASE WHEN source = 'llm_complete' AND outcome = 'accepted' THEN 1 END), \
+               COUNT(CASE WHEN source <> 'llm_complete' AND action = 'auto' \
+                          AND outcome = 'kept' THEN 1 END), \
+               COUNT(CASE WHEN source = 'llm_complete' AND outcome = 'typed' THEN 1 END), \
+               COUNT(CASE WHEN source = 'llm_complete' AND outcome = 'reverted' THEN 1 END), \
+               COUNT(CASE WHEN source = 'llm_complete' AND outcome = 'ignored' THEN 1 END) \
              FROM events WHERE ts >= ?1",
             [since],
             |r| {
@@ -409,6 +429,10 @@ impl Store {
                     suggestions_accepted: cnt(r.get(4)?),
                     completions_shown: cnt(r.get(5)?),
                     completions_accepted: cnt(r.get(6)?),
+                    fixes_kept: cnt(r.get(7)?),
+                    completions_typed: cnt(r.get(8)?),
+                    completions_undone: cnt(r.get(9)?),
+                    completions_ignored: cnt(r.get(10)?),
                     p50_latency_ms: 0,
                     p95_latency_ms: 0,
                 })
@@ -1080,6 +1104,29 @@ mod tests {
     }
 
     #[test]
+    fn what_became_of_completions_is_counted_apart() {
+        let dir = TempDir::new();
+        let s = Store::open(&dir.db()).unwrap();
+        use Outcome::*;
+        for outcome in [Accepted, Accepted, Typed, Typed, Typed, Ignored, Unknown, Timeout] {
+            let id = s.log(&completion("a.exe", " some words")).unwrap();
+            s.set_outcome(id, outcome).unwrap();
+        }
+        let undone = s.log(&completion("a.exe", " undone words")).unwrap();
+        s.set_outcome(undone, Accepted).unwrap();
+        s.set_outcome(undone, Reverted).unwrap();
+        s.log(&fix("spell", Action::Auto, "teh", "the")).unwrap();
+        let kept = s.log(&fix("spell", Action::Auto, "adn", "and")).unwrap();
+        s.set_outcome(kept, Kept).unwrap();
+        let m = s.metrics(None).unwrap();
+        assert_eq!((m.completions_shown, m.completions_accepted, m.completions_typed), (9, 2, 3));
+        assert_eq!((m.completions_undone, m.completions_ignored), (1, 1));
+        assert_eq!((m.fixes_auto, m.fixes_kept, m.fixes_reverted), (2, 1, 0), "one is still open");
+        assert_eq!(m.chars_saved, 2 * 11 + 3, "undone text saved nothing");
+        assert_eq!(s.recent_accepted(9, None).unwrap().len(), 2, "nor is it an example of the user's style");
+    }
+
+    #[test]
     fn landing_counts_the_latest_week_of_checks_per_app() {
         let dir = TempDir::new();
         let s = Store::open(&dir.db()).unwrap();
@@ -1171,10 +1218,16 @@ mod tests {
         assert_eq!(o.as_deref(), Some("accepted"));
         assert!(ts.is_some());
         s.set_outcome(a, Outcome::Ignored).unwrap();
-        s.set_outcome(a, Outcome::Reverted).unwrap(); // only Kept is overridable
+        s.set_outcome(a, Outcome::Unknown).unwrap();
         assert_eq!(outcome_of(&s, a).0.as_deref(), Some("accepted"));
 
-        // Kept is overridden by Reverted / Overwritten.
+        // Only Kept and Accepted are overridden, by Reverted / Overwritten.
+        s.set_outcome(a, Outcome::Reverted).unwrap();
+        assert_eq!(outcome_of(&s, a).0.as_deref(), Some("reverted"));
+        let ignored = mk();
+        s.set_outcome(ignored, Outcome::Ignored).unwrap();
+        s.set_outcome(ignored, Outcome::Reverted).unwrap();
+        assert_eq!(outcome_of(&s, ignored).0.as_deref(), Some("ignored"));
         let b = mk();
         s.set_outcome(b, Outcome::Kept).unwrap();
         s.set_outcome(b, Outcome::Reverted).unwrap();

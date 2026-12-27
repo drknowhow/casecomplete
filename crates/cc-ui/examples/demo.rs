@@ -61,7 +61,8 @@ fn seed(db: &Path) -> anyhow::Result<()> {
             let app = apps[rng.below(apps.len() as u64) as usize];
             let conf = (rng.unit() * rng.unit().sqrt()).clamp(0.02, 0.98);
             let p = (base * (0.4 + conf * 1.3)).clamp(0.02, 0.9);
-            let outcome = if rng.unit() < p { "accepted" } else if rng.unit() < 0.7 { "ignored" } else { "timeout" };
+            let rest = ["ignored", "ignored", "ignored", "typed", "unknown", "reverted"][rng.below(6) as usize];
+            let outcome = if rng.unit() < p { "accepted" } else { rest };
             let latency = 70 + rng.below(100) as i64 + if rng.below(10) == 0 { rng.below(250) as i64 } else { 0 };
             let text = texts[rng.below(texts.len() as u64) as usize];
             insert.execute(rusqlite::params![ts, app, "llm_complete", "complete", conf, "", text, "suggested", outcome, ts + 2000, latency])?;
