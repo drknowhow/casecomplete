@@ -14,6 +14,8 @@
 - The check for passwords, card numbers and other long numbers now covers all text that the language model gets. For a fix, the sentence before the one you type could go to it unchecked. The model runs on your PC, so that text did not leave it
 - The confidence setting now applies to words. It starts at 0.70, and a value set in 0.1.6 or earlier is not taken over, since it was measured over a sentence. At the right end of the slider no words are offered, and fixes go on
 - Words and sentences are counted apart. The keys you press for a suggestion are deducted from the characters it saved, so a word you take saves one less than it has letters
+- Shift+Enter pressed while a fix or a suggestion goes in stays Shift+Enter. It arrived as Enter, which sends the message in many chat apps
+- Tab or Ctrl pressed while a fix is being undone waits until the undo is complete. In Notepad it could stop half way
 - Fixes in a long text without a click or a caret key in between keep getting the language model's view. The text sent to it could grow until the model refused it, which was most likely in terminals
 
 ## 0.1.6 (2026-12-27)
