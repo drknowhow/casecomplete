@@ -19,8 +19,8 @@ pub struct FixWatch {
 }
 
 impl FixWatch {
-    pub fn new(event_id: i64, word: Range<usize>, whole: bool) -> FixWatch {
-        FixWatch { event_id, since: Instant::now(), word: Some(word), whole, known: true }
+    pub fn new(event_id: i64, since: Instant, word: Range<usize>, whole: bool) -> FixWatch {
+        FixWatch { event_id, since, word: Some(word), whole, known: true }
     }
 
     /// The user types a character behind `len` others. True when that is inside the fixed
@@ -68,7 +68,7 @@ mod tests {
 
     /// "I receive ", fixed just now.
     fn fixed() -> FixWatch {
-        FixWatch::new(1, 2..9, true)
+        FixWatch::new(1, Instant::now(), 2..9, true)
     }
 
     #[test]
@@ -77,7 +77,7 @@ mod tests {
         assert!((10..40).all(|len| !w.typed_over(len)), "typing on");
         assert!((2..10).all(|len| w.survives(len)));
         assert!(!w.survives(1), "deleted past the word");
-        assert!(!FixWatch::new(1, 0..7, true).survives(0), "the word was all there was");
+        assert!(!FixWatch::new(1, Instant::now(), 0..7, true).survives(0), "the word was all there was");
         // Ctrl+A, Backspace, and the next sentence starts the same.
         w.lose_sight();
         assert!(w.survives(0));
@@ -100,7 +100,7 @@ mod tests {
         assert!(!w.typed_over(5), "not before the field is read");
         w.read_again(0, 5, true);
         assert!(w.typed_over(5));
-        let mut part = FixWatch::new(1, 2..9, false);
+        let mut part = FixWatch::new(1, Instant::now(), 2..9, false);
         part.lose_sight();
         part.read_again(0, 5, true);
         assert!(!part.typed_over(5), "counted from another place");
@@ -118,7 +118,7 @@ mod tests {
 
     #[test]
     fn the_word_moves_with_text_read_in_front_of_it() {
-        let mut w = FixWatch::new(1, 2..9, false);
+        let mut w = FixWatch::new(1, Instant::now(), 2..9, false);
         w.read_again(10, 110, true);
         assert!(w.typed_over(102) && !w.typed_over(8) && !w.typed_over(110));
         w.read_again(110, 5, false);
