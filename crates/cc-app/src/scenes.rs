@@ -30,6 +30,7 @@ const Z: u32 = 0x5A;
 enum Key {
     Char(char),
     Plain(u32),
+    Shift(u32),
     Ctrl(u32),
     CtrlShift(u32),
     CtrlAlt(u32),
@@ -117,8 +118,6 @@ struct Sim {
     /// Until then the app that has the focus takes in what was typed for the user, and must not
     /// be asked anything.
     busy: Cell<Instant>,
-    /// The user holds Shift until then.
-    shift_until: Cell<Instant>,
     /// The fields give this many characters less than were typed, and their caret stands there.
     lag: Cell<usize>,
     /// Where the last ghost was drawn.
@@ -192,13 +191,14 @@ impl Sim {
 
     /// The user presses a key.
     fn press(&self, key: Key) {
-        if self.sending.get() && !matches!(key, Char(_) | Plain(BACK | ENTER)) {
+        if self.sending.get() && !matches!(key, Char(_) | Plain(BACK | ENTER) | Shift(ENTER)) {
             self.waiting.borrow_mut().push(Box::new(move |sim| sim.press(key)));
             return;
         }
         let (vk, ctrl, alt, shift) = match key {
             Char(_) => (0x41, false, false, false),
             Plain(vk) => (vk, false, false, false),
+            Shift(vk) => (vk, false, false, true),
             Ctrl(vk) => (vk, true, false, false),
             CtrlShift(vk) => (vk, true, false, true),
             CtrlAlt(vk) => (vk, true, true, false),
@@ -250,6 +250,7 @@ impl Sim {
         match key {
             Char(c) => field.text.push(c),
             Plain(ENTER) => field.text.push('\n'),
+            Shift(ENTER) => field.text.push(cc_inject::SHIFT_ENTER),
             Plain(TAB) => field.text.push('\t'),
             Plain(BACK) => drop(field.text.pop()),
             Plain(LCTRL | LSHIFT) => {}
@@ -327,9 +328,6 @@ impl Desk for Sim {
     fn alt_or_win_held(&self) -> bool {
         false
     }
-    fn shift_held(&self) -> bool {
-        self.now() < self.shift_until.get()
-    }
     fn retype<'t>(&self, delete: usize, text: &str, go_on: GoOn<'_, 't>) -> Result<Option<usize>> {
         let mut deleted = 0;
         for (backspaces, piece) in cc_inject::edit_pieces(delete, text) {
@@ -355,10 +353,7 @@ impl Desk for Sim {
         Ok(n)
     }
     fn type_text<'t>(&self, text: &str, _how: How, gap: Duration, go_on: GoOn<'_, 't>) -> Result<bool> {
-        let key = |c| {
-            assert!(!matches!(c, '\t' | '\n') || !self.shift_held(), "it is another key with Shift");
-            self.reach_app(if c == '\n' { Plain(ENTER) } else { Char(c) })
-        };
+        let key = |c| self.reach_app(if c == '\n' { Plain(ENTER) } else { Char(c) });
         let pieces = if gap.is_zero() { cc_inject::pieces(text) } else { text.split_inclusive(|_| true).collect() };
         for piece in pieces {
             let Some(turn) = go_on() else { return Ok(false) };
@@ -486,7 +481,6 @@ fn scene(fields: Vec<Field>) -> Scene {
         held: Cell::new(false),
         painted: Cell::default(),
         busy: Cell::new(*START),
-        shift_until: Cell::new(*START),
         lag: Cell::new(0),
         drawn_x: Cell::new(0),
         requests: RefCell::default(),
@@ -1823,27 +1817,41 @@ fn a_modifier_does_not_leave_half_an_undo() {
         for modifier in [LSHIFT, LCTRL] {
             // After each Backspace and each letter, and before and after all of them.
             for keys_in in 0..14 {
-                for held in [Plain(TAB), Char('x')] {
+                for (held, there) in [(Plain(TAB), '\t'), (Char('x'), 'x'), (Shift(ENTER), cc_inject::SHIFT_ENTER), (Plain(ENTER), '\n')] {
                     let mut s = scene(vec![app.clone()]);
                     s.types("so thhe ");
                     s.wait(300);
                     s.meanwhile(When::Read, move |sim| sim.press(held));
                     (0..keys_in).for_each(|_| s.meanwhile(When::Typed, |_| {}));
                     s.meanwhile(When::Typed, move |sim| {
-                        sim.shift_until.set(sim.now() + Duration::from_millis(if modifier == LSHIFT { 200 } else { 0 }));
                         sim.press(Plain(modifier));
                         sim.press(Char('Y'));
                     });
                     s.press(Plain(BACK));
                     s.sim.meanwhile.borrow_mut().clear();
                     s.wait(800);
-                    let (text, held) = (s.sim.text(0), if held == Char('x') { 'x' } else { '\t' });
-                    let whole = [format!("so thhe {held}"), format!("so thhe {held}Y")];
+                    let text = s.sim.text(0);
+                    let whole = [format!("so thhe {there}"), format!("so thhe {there}Y")];
                     assert!(whole.contains(&text), "{} {modifier:#x} {keys_in}: {text:?}", app.exe);
                     assert!(!s.app.swallow.capturing());
                 }
             }
         }
+    }
+}
+
+#[test]
+fn enter_with_shift_behind_an_undo_is_an_enter_for_the_app_too() {
+    for (held, there) in [(Plain(ENTER), "so thhe \n"), (Shift(ENTER), "so thhe \u{2028}")] {
+        let mut s = scene(vec![notepad()]);
+        s.types("so thhe ");
+        s.wait(300);
+        s.meanwhile(When::Read, move |sim| sim.press(held));
+        s.press(Plain(BACK));
+        while s.app.swallow.capturing() {
+            s.wait(10);
+        }
+        assert_eq!((s.sim.text(0).as_str(), s.app.shadow.text()), (there, "so thhe \n"));
     }
 }
 
@@ -2046,7 +2054,10 @@ fn a_sentence_needs_no_word_to_begin_with() {
     // What is typed, what the model expects next, what it is then sent, what it writes, and
     // what is on show.
     type Case = (&'static str, &'static [(&'static str, f32)], &'static str, &'static [&'static str], Option<&'static str>);
-    let cases: [Case; 9] = [
+    let cases: [Case; 12] = [
+        ("Hi Anna,", &[], "Hi Anna,", &[" \nThank", " you"], Some(" Thank you")),
+        ("Hi Anna,", &[], "Hi Anna,", &["\n", "Thank", " you"], Some(" Thank you")),
+        ("so ", &[(" 1", 0.9)], "so", &[" ", "it", " is"], Some("it is")),
         ("Hi Anna, ", &[], "Hi Anna,", &["\n\n", "Thank", " you"], Some("Thank you")),
         ("Hi Anna,", &[], "Hi Anna,", &[" ", "\nThank", " you"], Some(" Thank you")),
         ("so ", &[], "so", &["\n", " one", "\ttwo\r\n"], Some("one two")),

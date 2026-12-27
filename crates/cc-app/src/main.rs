@@ -68,8 +68,6 @@ const N_PREDICT: u32 = 24;
 /// So much of a field's text is read, in characters. The first `word::MARGIN` of a longer one
 /// are only looked through for secrets.
 const CONTEXT_CHARS: usize = 800 + word::MARGIN;
-/// A held Tab or Enter waits so long at most for the user to let go of Shift.
-const SHIFT_WAITS: Duration = Duration::from_millis(500);
 /// How far behind the caret the line is looked at.
 const BEHIND_CHARS: usize = 200;
 const REVERT_WINDOW_MS: u64 = 3000;
@@ -1964,12 +1962,6 @@ impl App {
         let arrived = self.arrived;
         for (c, number, window, at) in keys {
             swallow.keep_hold();
-            // They were pressed before Shift was, and are other keys with it.
-            let until = self.desk.now() + SHIFT_WAITS;
-            while matches!(c, '\t' | '\n') && self.desk.shift_held() && self.desk.now() < until {
-                swallow.keep_hold();
-                self.desk.sleep(Duration::from_millis(10));
-            }
             let gap = self.key_gap();
             let elsewhere = Cell::new(false);
             let desk = self.desk.clone();
@@ -2003,7 +1995,7 @@ impl App {
             }
             let ev = match c {
                 '\u{8}' => HookEvent::Backspace,
-                '\n' => HookEvent::Enter,
+                '\n' | cc_inject::SHIFT_ENTER => HookEvent::Enter,
                 '\t' => HookEvent::Tab(0),
                 _ => HookEvent::Char(c),
             };
@@ -2238,24 +2230,27 @@ impl App {
         self.logprob_sum += logprob.unwrap_or_default();
         self.tok_count += 1;
         self.offer.confidence = (self.logprob_sum / self.tok_count as f32).exp();
-        let mut text = text.as_str();
-        if let Some(rest) = offer::after_empty_lines(text).filter(|_| self.offer.text.trim().is_empty()) {
-            self.new_line = true;
-            text = rest;
-        }
-        let (line, over) = offer::first_line(text);
-        let mut text = line.as_str();
-        if self.space_typed && !text.is_empty() {
-            self.space_typed = false;
-            if text.starts_with(char::is_alphanumeric) && !self.new_line {
+        let begun = !self.offer.text.trim().is_empty();
+        let after = offer::after_empty_lines(&text).filter(|_| !begun);
+        self.new_line |= after.is_some();
+        let (mut line, over) = offer::first_line(after.unwrap_or(&text));
+        if !begun && !line.trim().is_empty() {
+            // The first word. What the model wrote before it are spaces.
+            let apart = self.new_line || !self.offer.text.is_empty() || !line.starts_with(char::is_alphanumeric);
+            if self.space_typed && !apart {
                 // It goes on with the word before the space, and that one is over.
                 self.cancel_ghost();
                 return;
             }
-            text = text.strip_prefix(' ').unwrap_or(text);
+            if self.space_typed || self.new_line {
+                let gap = if self.shadow.text().ends_with(char::is_whitespace) { "" } else { " " };
+                line = format!("{gap}{}", line.trim_start());
+                self.offer.text.clear();
+                self.ghost.clear();
+            }
         }
-        self.offer.text.push_str(text);
-        self.ghost.push_str(text);
+        self.offer.text.push_str(&line);
+        self.ghost.push_str(&line);
         if degenerate(&self.offer.text) {
             self.cancel_ghost();
             return;
