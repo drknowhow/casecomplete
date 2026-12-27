@@ -190,6 +190,14 @@ pub fn foreground() -> isize {
     unsafe { GetForegroundWindow().0 as isize }
 }
 
+/// The control in it that gets the keys, 0 when none does. Many apps have only the one window
+/// for all their fields. Quick too.
+pub fn focused_control() -> isize {
+    let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    // SAFETY: `info` is valid for the call; 0 stands for the thread in front.
+    unsafe { GetGUIThreadInfo(0, &mut info) }.map_or(0, |()| info.hwndFocus.0 as isize)
+}
+
 pub fn focus_info() -> Option<FocusInfo> {
     unsafe {
         let fg = GetForegroundWindow();

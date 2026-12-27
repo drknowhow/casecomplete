@@ -41,6 +41,8 @@ use Key::*;
 #[derive(Debug, Clone)]
 struct Field {
     window: isize,
+    /// A window of its own in that window, or that window.
+    control: isize,
     element: u64,
     exe: &'static str,
     text: String,
@@ -59,6 +61,7 @@ struct Field {
 fn field(window: isize, element: u64, exe: &'static str) -> Field {
     Field {
         window,
+        control: window,
         element,
         exe,
         text: String::new(),
@@ -284,7 +287,7 @@ impl Desk for Sim {
         self.happens(When::Focus);
         let f = self.look();
         Some(FocusInfo {
-            hwnd: f.window,
+            hwnd: f.control,
             window: f.window,
             element: f.element,
             exe: f.exe.into(),
@@ -298,6 +301,9 @@ impl Desk for Sim {
     }
     fn foreground(&self) -> isize {
         self.fields.borrow()[self.focus.get()].window
+    }
+    fn focused_control(&self) -> isize {
+        self.fields.borrow()[self.focus.get()].control
     }
     fn text_before_caret(&self, max_chars: usize) -> Option<String> {
         self.happens(When::Read);
@@ -683,15 +689,18 @@ fn a_terminal_that_comes_to_the_front_gets_nothing_of_a_fix() {
 }
 
 #[test]
-fn a_window_that_comes_to_the_front_during_a_slow_fix_stops_it() {
-    for keys_in in 0..8 {
-        let mut s = scene(vec![notepad(), Field { text: "dear thhe ".into(), ..field(2, 1, "mail.exe") }]);
-        s.types("so thhe");
-        (0..keys_in).for_each(|_| s.meanwhile(When::Typed, |_| {}));
-        s.meanwhile(When::Typed, |sim| sim.focus.set(1));
-        s.types(" ");
-        s.wait(500);
-        assert_eq!(s.sim.text(1), "dear thhe ", "after {keys_in} keys");
+fn another_window_or_control_that_gets_the_focus_during_a_slow_fix_stops_it() {
+    // The second one is another control in the same window, such as a search box.
+    for other in [field(2, 1, "mail.exe"), Field { control: 12, ..field(1, 2, "notepad.exe") }] {
+        for keys_in in 0..8 {
+            let mut s = scene(vec![notepad(), Field { text: "dear thhe ".into(), ..other.clone() }]);
+            s.types("so thhe");
+            (0..keys_in).for_each(|_| s.meanwhile(When::Typed, |_| {}));
+            s.meanwhile(When::Typed, |sim| sim.focus.set(1));
+            s.types(" ");
+            s.wait(500);
+            assert_eq!(s.sim.text(1), "dear thhe ", "{} after {keys_in} keys", other.exe);
+        }
     }
 }
 

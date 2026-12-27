@@ -16,7 +16,8 @@
 - Words and sentences are counted apart. The keys you press for a suggestion are deducted from the characters it saved, so a word you take saves one less than it has letters
 - Shift+Enter pressed while a fix or a suggestion goes in stays Shift+Enter. It arrived as Enter, which sends the message in many chat apps
 - Tab pressed while a fix is being undone is typed after the undo, and Ctrl no longer stops it. In Notepad either of them could stop it half way
-- Notepad gets the next letter of a fix or a suggestion only when the last one is in its text. A letter could get lost when Notepad was busy for a moment
+- In Notepad, each letter of a fix or a suggestion waits until the cursor has moved for the last one, for up to 0.1 seconds. A letter could get lost when Notepad was busy for a moment, and this makes it less likely
+- A fix or a suggestion that goes in letter by letter stops when the focus moves to another field that is a control of its own in the same window, such as a search box. The rest of it could end up there
 - Fixes in a long text without a click or a caret key in between keep getting the language model's view. The text sent to it could grow until the model refused it, which was most likely in terminals
 
 ## 0.1.6 (2026-12-27)

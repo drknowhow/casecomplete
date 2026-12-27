@@ -1350,15 +1350,18 @@ impl App {
     }
 
     /// Tells, while keys go in, whether the caret can still be where it was after the last event
-    /// handled: no key or click has reached an app since, the same window is in front, and no
-    /// Alt or Win is held. Clicks and shortcuts go through while text keys are held.
+    /// handled: no key or click has reached an app since, the same window is in front, the focus
+    /// is in the control where it is now, and no Alt or Win is held. Clicks and shortcuts go
+    /// through while text keys are held.
     /// The answer holds for as long as the turn it returns lasts.
     fn steady<'s>(&self, swallow: &'s SwallowState) -> impl Fn() -> Option<Turn<'s>> + 's {
         let (desk, applied, window) = (self.desk.clone(), self.applied, self.last_window);
+        let control = desk.focused_control();
         move || {
             let turn = swallow.turn();
             swallow.keep_hold();
-            (swallow.passed() == applied && desk.foreground() == window && !desk.alt_or_win_held()).then_some(turn)
+            let there = desk.foreground() == window && desk.focused_control() == control;
+            (swallow.passed() == applied && there && !desk.alt_or_win_held()).then_some(turn)
         }
     }
 
@@ -1762,7 +1765,8 @@ impl App {
             return false;
         }
         // Last, since reading the text can take a while. While a slow edit goes in key by key,
-        // only the window is watched: apps that need one must not be asked meanwhile.
+        // only the window and the control in it are watched: apps that need such an edit must
+        // not be asked for their text meanwhile.
         if !self.same_field() {
             self.dropped("edit", "the focus moved to another field");
             self.end_capture();

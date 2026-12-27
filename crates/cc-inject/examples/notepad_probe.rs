@@ -1,10 +1,12 @@
 //! Compares ways to type into Notepad: how many letters arrive wrong, and how long a letter
-//! takes. Opens Notepad with an empty file of its own, takes the front for about a minute and
-//! stops when another window comes to the front:
-//! cargo run --release -p cc-inject --example notepad_probe -- <empty .txt file>
+//! takes. Opens Notepad with a new file of its own, takes the front for about a minute and
+//! stops when another window or tab comes to the front, or when the field holds a text that is
+//! not from here:
+//! cargo run --release -p cc-inject --example notepad_probe
 
+use std::cell::RefCell;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use cc_inject::Gap;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -18,6 +20,24 @@ fn title(window: HWND) -> String {
     let mut buf = [0u16; 256];
     let n = unsafe { GetWindowTextW(window, &mut buf) };
     String::from_utf16_lossy(&buf[..n as usize])
+}
+
+fn class(window: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(window, &mut buf) };
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+fn focus() -> HWND {
+    let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    unsafe { GetGUIThreadInfo(0, &mut info) }.map_or(HWND::default(), |()| info.hwndFocus)
+}
+
+/// Whether Notepad's window shows the tab of this file, and no other.
+fn shows(window: HWND, file: &str) -> bool {
+    let title = title(window);
+    let tab = title.trim_start_matches('*').strip_suffix(" - Notepad");
+    class(window) == "Notepad" && tab.is_some_and(|tab| tab == file || Some(tab) == file.strip_suffix(".txt"))
 }
 
 fn text(field: HWND) -> String {
@@ -41,34 +61,57 @@ fn wrong(want: &str, got: &str) -> usize {
     a.len().max(b.len()) - row[b.len()]
 }
 
+/// Whether the field can have got `got` from the keys of `sent` alone. Some may be missing or
+/// swapped. Anything else is not from here, and is neither shown nor deleted.
+fn only_from(sent: &str, got: &str) -> bool {
+    let mut left: Vec<char> = sent.chars().collect();
+    got.chars().all(|c| left.iter().position(|&l| l == c).map(|at| left.swap_remove(at)).is_some())
+}
+
 fn main() -> anyhow::Result<()> {
-    let path = std::env::args().nth(1).expect("usage: notepad_probe <empty .txt file>");
-    std::fs::write(&path, "")?;
-    let name = std::path::Path::new(&path).file_name().unwrap().to_string_lossy().into_owned();
+    let id = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_millis();
+    let name = format!("notepad-probe-{}-{id}.txt", std::process::id());
+    let path = std::env::temp_dir().join(&name);
+    // Fails when there is such a file: no text of anybody else is ever opened here.
+    std::fs::File::create_new(&path)?;
     Command::new("notepad.exe").arg(&path).spawn()?;
     let since = Instant::now();
     let window = loop {
         let front = unsafe { GetForegroundWindow() };
-        if title(front).contains(&name) {
+        if shows(front, &name) {
             break front;
         }
         anyhow::ensure!(since.elapsed().as_secs() < 15, "Notepad did not come to the front");
         std::thread::sleep(Duration::from_millis(100));
     };
     std::thread::sleep(Duration::from_millis(1500));
-    let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-    unsafe { GetGUIThreadInfo(0, &mut info)? };
-    let field = info.hwndFocus;
-    let mut class = [0u16; 64];
-    let n = unsafe { GetClassNameW(field, &mut class) };
-    println!("the field is a {}", String::from_utf16_lossy(&class[..n as usize]));
-    let there = || unsafe { GetForegroundWindow() == window && title(window).contains(&name) }.then_some(());
+    let field = focus();
+    println!("the field is a {}", class(field));
+    anyhow::ensure!(class(field) == "RichEditD2DPT", "that is not Notepad's text field");
+    anyhow::ensure!(unsafe { GetAncestor(field, GA_ROOT) } == window, "the field is in another window");
+    // The text as it was when last looked at.
+    let ours = RefCell::new(String::new());
+    let look = |sent: &str| -> anyhow::Result<()> {
+        let got = text(field);
+        anyhow::ensure!(only_from(sent, &got), "the field holds a text that is not from here");
+        ours.replace(got);
+        Ok(())
+    };
+    let there = || {
+        let front = unsafe { GetForegroundWindow() } == window && focus() == field;
+        (front && shows(window, &name)).then_some(())
+    };
     let clear = || -> anyhow::Result<()> {
-        anyhow::ensure!(there().is_some(), "another window came to the front");
-        unsafe { SendMessageW(field, EM_SETSEL, WPARAM(0), LPARAM(-1)) };
-        cc_inject::press(0x2E, false, false, false)?;
+        anyhow::ensure!(there().is_some(), "another window or tab came to the front");
+        anyhow::ensure!(text(field) == *ours.borrow(), "the field holds a text that is not from here");
+        // To this very field, whatever is in front by now.
+        unsafe {
+            SendMessageW(field, EM_SETSEL, WPARAM(0), LPARAM(-1));
+            SendMessageW(field, WM_CLEAR, WPARAM(0), LPARAM(0));
+        }
         std::thread::sleep(Duration::from_millis(250));
-        anyhow::ensure!(text(field).is_empty(), "the field could not be emptied");
+        look(&TEXT.repeat(2))?;
+        anyhow::ensure!(ours.borrow().is_empty(), "the field could not be emptied");
         Ok(())
     };
     let ms = Duration::from_millis;
@@ -87,10 +130,11 @@ fn main() -> anyhow::Result<()> {
                 }
                 clear()?;
                 let since = Instant::now();
-                anyhow::ensure!(cc_inject::type_text_keys(TEXT, *gap, there)?, "another window came to the front");
+                anyhow::ensure!(cc_inject::type_text_keys(TEXT, *gap, there)?, "another window or tab came to the front");
                 let took = since.elapsed();
                 std::thread::sleep(ms(300));
-                let got = text(field);
+                look(TEXT)?;
+                let got = ours.borrow().clone();
                 sums[n].0 += wrong(TEXT, &got);
                 sums[n].1 += took;
                 sums[n].2 += TEXT.chars().count();
@@ -99,11 +143,13 @@ fn main() -> anyhow::Result<()> {
                 }
                 // Then as a fix does it.
                 if n == 1 {
-                    let gone = cc_inject::backspace_slow(20, *gap, there)?;
-                    cc_inject::type_text_keys("summer dinner ", *gap, there)?;
+                    let all = cc_inject::backspace_slow(20, *gap, there)? == 20
+                        && cc_inject::type_text_keys("summer dinner ", *gap, there)?;
+                    anyhow::ensure!(all, "another window or tab came to the front");
                     std::thread::sleep(ms(300));
+                    look(&format!("{TEXT}summer dinner "))?;
                     let want = format!("{}summer dinner ", &TEXT[..TEXT.len() - 20]);
-                    println!("{way}, after {gone} Backspaces: {} letters wrong", wrong(&want, &text(field)));
+                    println!("{way}, after 20 Backspaces: {} letters wrong", wrong(&want, &ours.borrow()));
                 }
             }
         }
@@ -115,11 +161,18 @@ fn main() -> anyhow::Result<()> {
     if done.is_ok() {
         clear()?;
         // Saves the empty file and closes its tab.
+        anyhow::ensure!(there().is_some(), "another window or tab came to the front");
         cc_inject::press(b'S'.into(), true, false, false)?;
         std::thread::sleep(ms(600));
         if there().is_some() && !title(window).starts_with('*') {
             cc_inject::press(b'W'.into(), true, false, false)?;
+            std::thread::sleep(ms(600));
         }
+    }
+    if shows(window, &name) {
+        println!("left open: {}", path.display());
+    } else if std::fs::metadata(&path)?.len() == 0 {
+        std::fs::remove_file(&path)?;
     }
     done
 }
