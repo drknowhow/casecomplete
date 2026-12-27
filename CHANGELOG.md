@@ -4,12 +4,12 @@
 
 - When Windows silently stops telling the app about your keys, which it does to a program that once answered too slowly, the app notices within about two seconds of typing and reconnects. Until now fixes and suggestions stayed off until a restart
 - Ctrl+Alt+Z goes to the program you are in when there is no fix to undo, and also while CaseComplete is paused. On keyboard layouts where AltGr+Z types a letter, such as Polish, it types that letter
-- A grey suggestion goes away when you turn the mouse wheel or when another program types something, instead of staying over other text
-- After another program has typed into your field, the field is read again at once, not only after your next key
+- A grey suggestion goes away when you turn the mouse wheel or when another program presses keys, instead of staying over other text. Text that a program puts into the field without key presses still goes unnoticed until your next key
+- After another program has pressed keys in your field, the field is read again at once, not only after your next key
 - A fix, its undo and a suggestion go only into the field they were made for, also when a web page has moved the cursor to another field of the same window by itself
 - Keys you type while a fix or a suggestion goes in stay in order with a click, a caret key, a shortcut or a Tab that follows at once, and go where you typed them. If another window comes to the front by itself in that moment, they are dropped instead of typed there
 - A click, a shortcut or Shift that comes while a fix goes in no longer lands in the middle of it: the fix is finished first. The rest of it, Backspaces included, could end up in the place you clicked
-- A click or a shortcut right after Tab stops a long suggestion after the next word or two, for the same reason. The same goes for a long replacement from your own list
+- A click or a shortcut right after Tab stops a long suggestion after the next word or two, for the same reason. The same goes for a long replacement from your own list. In Notepad, where keys go in one by one, a click or a shortcut still stops a fix or a suggestion at once, which can leave a word cut short
 - Shift or Ctrl pressed while a suggestion goes in no longer turns the words after it into capitals or shortcuts
 - If the app gets stuck while it holds your keys during a fix, they are typed after about a second, in order and once
 - Pressing Backspace twice at once after a fix undoes it and then deletes a character. The second press used to be lost
