@@ -31,7 +31,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -133,9 +133,10 @@ pub struct SwallowState {
     sending: Mutex<Sending>,
     /// A key or click of the user waits for its turn.
     waiting: AtomicBool,
-    /// The Ctrl, Shift or the like that the user has just pressed, 0 for none. The hook is asked
-    /// before Windows takes the key for held, so a text made in between would be typed with it.
-    coming: AtomicU32,
+    /// The Ctrl, Shift or the like that the user has just pressed, 0 for none, and above it the
+    /// number of that press. The hook is asked before Windows takes the key for held, so a text
+    /// made in between would be typed with it.
+    coming: AtomicU64,
     is_down: IsDown,
     /// None of the records of a turn came by the hook.
     unheard: AtomicBool,
@@ -180,8 +181,9 @@ pub struct Turn<'a> {
 impl cc_inject::Turn for Turn<'_> {
     fn sends(&self, records: &mut [INPUT]) {
         let mut sending = self.state.sending();
+        sending.first = next(sending.last);
         for r in records.iter_mut() {
-            sending.last = sending.last.wrapping_add(1).max(1);
+            sending.last = next(sending.last);
             // SAFETY: cc-inject sends nothing but keyboard records.
             unsafe { r.Anonymous.ki.dwExtraInfo |= (sending.last as usize) << NUMBER_SHIFT };
         }
@@ -196,6 +198,9 @@ impl Drop for Turn<'_> {
         // Windows has asked the hooks about every record by the time that the call returns.
         let mut sending = self.state.sending();
         if std::mem::take(&mut sending.open) && !sending.heard {
+            // Counted at once, which stops an edit of several pieces: a click would have the
+            // next one sent twice. The hook thread tells the orchestrator.
+            self.state.pass(None);
             self.state.unheard.store(true, Ordering::SeqCst);
         }
     }
@@ -211,7 +216,9 @@ struct Sending {
     open: bool,
     /// One of them has come by.
     heard: bool,
-    /// The number of the last record so far. They count on from one call to the next.
+    /// The numbers of the first record of this call and of the last one so far. They count on
+    /// from one call to the next.
+    first: u32,
     last: u32,
     /// Records up to this number are late: the hook thread has sent what was left of them.
     late: u32,
@@ -221,6 +228,10 @@ struct Sending {
 fn own_key(extra: usize) -> Option<(u32, usize)> {
     let (number, tag) = ((extra >> NUMBER_SHIFT) as u32, extra & u32::MAX as usize);
     (tag == INJECT_TAG || tag == CTRL_BACK_TAG).then_some((number, tag))
+}
+
+fn next(number: u32) -> u32 {
+    number.wrapping_add(1).max(1)
 }
 
 /// Whether record `a` is `b` or one before it. The numbers may start over.
@@ -260,6 +271,13 @@ struct First<'a> {
     _waiting: Waiting<'a>,
     /// When the hook was asked.
     begun: Instant,
+}
+
+#[cfg(test)]
+impl Drop for First<'_> {
+    fn drop(&mut self) {
+        tests::LONGEST_MS.fetch_max(self.begun.elapsed().as_millis() as u64, Ordering::SeqCst);
+    }
 }
 
 /// What became of a text key.
@@ -316,7 +334,7 @@ impl SwallowState {
     /// the like that the user has just pressed. Not to be called on that thread: it would keep
     /// the keys from arriving that the other one waits for.
     pub fn turn(&self) -> Turn<'_> {
-        let mut since = None;
+        let mut awaited = (0, Instant::now());
         loop {
             // What the user does goes first: the hook only looks now and then whether it may,
             // and would never find a gap in a long text.
@@ -324,10 +342,12 @@ impl SwallowState {
                 let turn = Turn { state: self, _hands: self.hands.lock().unwrap_or_else(|e| e.into_inner()) };
                 // During the turn, since the hook thread says so before it looks for one.
                 let coming = self.coming.load(Ordering::SeqCst);
-                let arrived = coming == 0 || (self.is_down.0)(coming);
+                if coming != awaited.0 {
+                    awaited = (coming, Instant::now());
+                }
+                let arrived = coming == 0 || (self.is_down.0)(coming as u32);
                 // Another program can have swallowed it.
-                let waited = since.get_or_insert_with(Instant::now).elapsed();
-                if arrived || waited >= Duration::from_millis(TURN_WAIT_MS) {
+                if arrived || awaited.1.elapsed() >= Duration::from_millis(TURN_WAIT_MS) {
                     let _ = self.coming.compare_exchange(coming, 0, Ordering::SeqCst, Ordering::SeqCst);
                     return turn;
                 }
@@ -348,7 +368,7 @@ impl SwallowState {
     /// Record `number` of the orchestrator's comes by. Whether it is late.
     fn is_late(&self, number: u32) -> bool {
         let mut sending = self.sending();
-        sending.heard = true;
+        sending.heard |= up_to(sending.first, number);
         // Together with those before it that did not come by: another program has kept them.
         // SAFETY: as in `sends`.
         let of = |r: &INPUT| (unsafe { r.Anonymous.ki.dwExtraInfo } >> NUMBER_SHIFT) as u32;
@@ -737,6 +757,8 @@ pub struct Router {
     undo_down: Cell<bool>,
     /// The captured characters that the orchestrator has not typed yet, as far as is known.
     held: RefCell<VecDeque<Held>>,
+    /// The key that went down last, 0 when it is up again, and how many went down.
+    last_down: Cell<(u32, u32)>,
 }
 
 impl Router {
@@ -761,6 +783,7 @@ impl Router {
             caps: Cell::new(Caps::Up),
             undo_down: Cell::new(false),
             held: RefCell::default(),
+            last_down: Cell::default(),
         }
     }
 
@@ -776,8 +799,6 @@ impl Router {
     pub fn press(&self, p: Press, pointer_keys: impl FnOnce() -> bool, text: impl FnOnce() -> Typed) -> bool {
         let state = &self.swallow;
         if is_modifier(p.vk) {
-            // First, so that the orchestrator either has it seen or is seen capturing.
-            state.coming.store(p.vk, Ordering::SeqCst);
             if matches!(p.vk, vk::SHIFT | vk::LSHIFT | vk::RSHIFT | vk::CAPITAL) {
                 // In the middle of what is just going in it would change the letters after it.
                 drop(state.capturing().then(|| self.go_first()));
@@ -977,6 +998,15 @@ impl Router {
         self.send(self.swallow.passed(), HookEvent::Wheel);
     }
 
+    /// Tells the orchestrator when its own keys went by without a call, and returns whether.
+    fn tell_unheard(&self) -> bool {
+        let unheard = self.swallow.unheard.swap(false, Ordering::SeqCst);
+        if unheard {
+            self.unseen(None);
+        }
+        unheard
+    }
+
     /// Input went to the app that cannot be followed.
     fn unseen(&self, first: Option<&First>) {
         let seq = self.swallow.pass(first);
@@ -987,8 +1017,17 @@ impl Router {
 
     /// Any key event of the user, down or up, before [`Router::press`].
     pub fn follow(&self, vk: u32, down: bool, now: u64) {
-        // The keys of the user come one after the other, so the one before has arrived.
-        self.swallow.coming.store(0, Ordering::SeqCst);
+        let (last, presses) = self.last_down.get();
+        // One that another program swallows repeats too, and must not be awaited each time.
+        if !(down && vk == last) {
+            let presses = presses.wrapping_add(1);
+            self.last_down.set((if down { vk } else { 0 }, presses));
+            // The keys of the user come one after the other, so the one before has arrived. This
+            // is said before the look at the capture in `press`, so the orchestrator either has
+            // it seen or is seen capturing.
+            let coming = if down && is_modifier(vk) { u64::from(presses) << 32 | u64::from(vk) } else { 0 };
+            self.swallow.coming.store(coming, Ordering::SeqCst);
+        }
         if vk == vk::Z && !down {
             self.undo_down.set(false);
         }
@@ -1003,6 +1042,7 @@ impl Router {
     /// The hooks were not called for a while, or never yet.
     pub fn lost_track(&self, now: u64) {
         self.caps.set(Caps::Unknown(now));
+        self.last_down.set((0, self.last_down.get().1));
     }
 
     /// Whether the key steers the pointer if pointer keys are in use. While it is not known whether
@@ -1212,8 +1252,8 @@ fn hook_thread(router: impl FnOnce() -> Router, ready: mpsc::Sender<Result<u32, 
                 if let Some(Some(keys)) = with_router(|router| router.free_stuck_keys(now_ms(), front_window())) {
                     log::warn!("cc-hook: the app did not go on; {keys} held keys given back");
                 }
-                let unheard = with_router(|router| router.swallow.unheard.swap(false, Ordering::SeqCst));
-                if watch.look(now_ms(), last_input(), CALLS.get(), unheard == Some(true)) {
+                let unheard = with_router(Router::tell_unheard) == Some(true);
+                if watch.look(now_ms(), last_input(), CALLS.get(), unheard) {
                     hooks.put_back();
                 }
             }
@@ -1435,6 +1475,8 @@ mod tests {
 
     /// How many edits the hook thread finished.
     pub(super) static FINISHED: AtomicU64 = AtomicU64::new(0);
+    /// The longest that it kept a key or click waiting.
+    pub(super) static LONGEST_MS: AtomicU64 = AtomicU64::new(0);
 
     // ---- decide ----
 
@@ -1974,6 +2016,12 @@ mod tests {
         Press { vk, ctrl: false, alt: false, win: false, shift: false, window: HERE, now }
     }
 
+    /// A modifier goes down, as `handle_key` has it.
+    fn goes_down(router: &Router, vk: u32) {
+        router.follow(vk, true, 0);
+        assert!(!router.press(press(vk, 0), || false, || Typed::Nothing));
+    }
+
     fn altgr(vk: u32) -> Press {
         Press { ctrl: true, alt: true, ..press(vk, 0) }
     }
@@ -2355,7 +2403,11 @@ mod tests {
                 answer();
             }
         };
-        answer_for(round * 37 % 400);
+        // The keys are all in after 33.
+        while app.lock().unwrap().len() < round as usize * 7 % 34 {
+            answer();
+        }
+        answer_for(round % 5 * 10);
         with_router(asked_about);
         if !blocked {
             // The hooks of other programs are asked too.
@@ -2392,7 +2444,7 @@ mod tests {
         let mut finished = 0;
         for round in 0..600 {
             DOWN.store(false, Ordering::SeqCst);
-            let shift = |r: &Router| assert!(!r.press(press(vk::LSHIFT, 0), || false, || Typed::Nothing));
+            let shift = |r: &Router| goes_down(r, vk::LSHIFT);
             let raced = race(round, false, |_| DOWN.load(Ordering::SeqCst), shift, |_| DOWN.store(true, Ordering::SeqCst));
             assert_eq!(raced.text, PIECES.concat(), "round {round}");
             assert!(raced.whole);
@@ -2411,14 +2463,37 @@ mod tests {
             begun.elapsed().as_millis() as u64
         };
         for key in [vk::LSHIFT, vk::LCONTROL, vk::LMENU, vk::LWIN, vk::CAPITAL] {
-            assert!(!router.press(press(key, 0), || false, || Typed::Nothing));
+            goes_down(&router, key);
             assert!((TURN_WAIT_MS..HOLD_MS).contains(&waits()), "another program has swallowed it");
-            assert!(waits() < TURN_WAIT_MS, "once only");
+            goes_down(&router, key);
+            assert!(waits() < TURN_WAIT_MS, "once only, also when it repeats");
+            router.follow(key, false, 0);
             // Its release says that it did arrive.
-            assert!(!router.press(press(key, 0), || false, || Typed::Nothing));
+            goes_down(&router, key);
             router.follow(key, false, 0);
             assert!(waits() < TURN_WAIT_MS);
         }
+    }
+
+    #[test]
+    fn a_modifier_is_awaited_from_its_own_press_on() {
+        static CTRL: AtomicBool = AtomicBool::new(false);
+        let ms = Duration::from_millis;
+        let swallow = Arc::new(SwallowState::with_keys(|vk| vk == vk::LCONTROL && CTRL.load(Ordering::SeqCst)));
+        let router = Router::new(crossbeam_channel::unbounded().0, swallow.clone(), |_, _, _| {}, std::thread::yield_now);
+        // The other program swallows Caps Lock, and shortly before that is given up comes a Ctrl.
+        goes_down(&router, vk::CAPITAL);
+        std::thread::scope(|s| {
+            let app = s.spawn(|| {
+                drop(swallow.turn());
+                CTRL.load(Ordering::SeqCst)
+            });
+            std::thread::sleep(ms(TURN_WAIT_MS * 7 / 10));
+            goes_down(&router, vk::LCONTROL);
+            std::thread::sleep(ms(TURN_WAIT_MS * 6 / 10));
+            CTRL.store(true, Ordering::SeqCst);
+            assert!(app.join().unwrap(), "it went on before Ctrl had arrived");
+        });
     }
 
     #[test]
@@ -2431,7 +2506,7 @@ mod tests {
                 Instant::now()
             });
             std::thread::sleep(Duration::from_millis(20));
-            swallow.coming.store(vk::LSHIFT, Ordering::SeqCst);
+            swallow.coming.store(vk::LSHIFT.into(), Ordering::SeqCst);
             let over = Instant::now();
             drop(of_the_hook);
             assert!(app.join().unwrap() - over >= Duration::from_millis(TURN_WAIT_MS));
@@ -2470,6 +2545,10 @@ mod tests {
             assert_eq!(typed_by(&swallow.finish_sending().unwrap()), "y");
             drop(turn);
             assert!(!swallow.unheard.load(Ordering::SeqCst));
+            let (turn, _) = sends("z");
+            assert!(swallow.is_late(xy[1]));
+            drop(turn);
+            assert!(swallow.unheard.load(Ordering::SeqCst), "only an old one was heard");
         }
     }
 
@@ -2525,6 +2604,17 @@ mod tests {
             drop(turn);
             assert!(unheard());
         }
+        // An edit ends with the first piece that nobody heard, and the app is told.
+        let r = rig();
+        assert!(r.swallow.begin_capture(0));
+        let go_on = || Some(r.swallow.turn()).filter(|_| r.swallow.passed() == 0);
+        let sent = PIECES.iter().map_while(|piece| go_on().map(|turn| turn.sends(&mut records(piece))));
+        assert_eq!(sent.count(), 1);
+        assert_eq!(r.events(), []);
+        assert!(r.router.tell_unheard() && !r.router.tell_unheard());
+        assert_eq!(r.events(), [(2, E::Unseen)]);
+        // Keys that are held go in all the same.
+        assert!(r.key('x') && r.swallow.claim(&r.swallow.turn(), 1));
     }
 
     #[test]
@@ -2917,7 +3007,7 @@ mod tests {
             ("0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqr", 0),
         ];
         let window = fields.window.0 as isize;
-        let (mut stopped, mut slowest) = (0, [Duration::ZERO; 4]);
+        let (mut stopped, mut slowest, mut in_hook) = (0, [Duration::ZERO; 4], [0; 4]);
         for round in 0..24u64 {
             let kind = round as usize % 4;
             let (text, gap) = TEXTS[kind];
@@ -2942,7 +3032,9 @@ mod tests {
             });
             begins.recv().unwrap();
             std::thread::sleep(Duration::from_millis(round * gap.min(1)));
+            LONGEST_MS.store(0, Ordering::SeqCst);
             slowest[kind] = slowest[kind].max(fields.click(1));
+            in_hook[kind] = in_hook[kind].max(LONGEST_MS.load(Ordering::SeqCst));
             let whole = sender.join().unwrap();
             stopped += u32::from(!whole);
             fields.key(b);
@@ -2955,7 +3047,7 @@ mod tests {
             assert_eq!(fields.text(1), "b", "{round}");
         }
         let finished = FINISHED.load(Ordering::SeqCst);
-        println!("{finished} edits finished by the hook, {stopped} texts stopped, the slowest clicks arrived after {slowest:?}");
+        println!("{finished} edits finished by the hook, {stopped} texts stopped, the slowest clicks arrived after {slowest:?}, at most {in_hook:?} ms of it in the hook");
         assert!(finished > 0, "no click came while keys went in");
         assert!(stopped > 0, "no click came between two pieces");
     }
