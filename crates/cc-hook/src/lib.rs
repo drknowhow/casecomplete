@@ -921,7 +921,11 @@ impl Router {
         let state = &self.swallow;
         if is_modifier(p.vk) {
             let shift = matches!(p.vk, vk::SHIFT | vk::LSHIFT | vk::RSHIFT);
-            if (shift && !self.holds_a_key_for_shift()) || p.vk == vk::CAPITAL {
+            let ctrl = matches!(p.vk, vk::CONTROL | vk::LCONTROL | vk::RCONTROL);
+            // Giving the held keys back would stop an undo half way. The orchestrator lets go of
+            // Ctrl for what it sends, and waits for Shift where that matters.
+            let waits = state.undoing() && (shift || ctrl);
+            if waits || (shift && !self.holds_a_key_for_shift()) || p.vk == vk::CAPITAL {
                 // In the middle of what is just going in it would change the letters after it.
                 drop(state.capturing().then(|| self.go_first()));
             } else {
@@ -2533,6 +2537,17 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_and_shift_do_not_stop_an_undo() {
+        for (vk, stops) in [(vk::LSHIFT, false), (vk::RCONTROL, false), (vk::LMENU, true), (vk::LWIN, true)] {
+            let r = rig();
+            r.swallow.offer_undo(1000);
+            assert!(r.plain(press(vk::BACK, 0)) && r.plain(press(vk::TAB, 0)));
+            goes_down(&r.router, vk);
+            assert_eq!((r.swallow.passed(), r.typed().as_str()), if stops { (1, "\t") } else { (0, "") }, "{vk:#x}");
+        }
+    }
+
+    #[test]
     fn shift_comes_after_a_held_tab_and_not_after_letters() {
         for (keys, first) in [("ab\u{8}", ""), ("a\t", "a\t"), ("\n", "\n")] {
             let r = rig();
@@ -2546,6 +2561,8 @@ mod tests {
                     _ => r.key(c),
                 });
             }
+            // Before they are typed again.
+            r.swallow.take_undo();
             goes_down(&r.router, vk::LSHIFT);
             assert_eq!((r.typed().as_str(), r.swallow.capturing()), (first, first.is_empty()), "{keys:?}");
         }

@@ -219,6 +219,11 @@ pub fn shortcut_modifier_held() -> bool {
     key_held(VK_CONTROL) || alt_or_win_held()
 }
 
+/// Shift is held, with which Tab goes back and Enter does not send.
+pub fn shift_held() -> bool {
+    key_held(VK_SHIFT)
+}
+
 /// Alt or Win is held, so an injected key would fire a shortcut.
 pub fn alt_or_win_held() -> bool {
     [VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(key_held)
