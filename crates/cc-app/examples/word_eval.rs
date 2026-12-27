@@ -24,6 +24,8 @@ const LATE: [usize; 3] = [0, 1, 2];
 #[derive(Default)]
 struct Tally {
     offers: usize,
+    /// Those made before the first letter of the word.
+    ahead: usize,
     right: usize,
     saved: [usize; LATE.len()],
 }
@@ -73,6 +75,7 @@ fn main() -> anyhow::Result<()> {
                         let right = whole == truth.to_lowercase();
                         if shown.as_ref() != Some(&whole) {
                             tally.offers += 1;
+                            tally.ahead += usize::from(n == 0);
                             tally.right += usize::from(right);
                             shown = Some(whole);
                         }
@@ -96,12 +99,13 @@ fn main() -> anyhow::Result<()> {
         asked.sort_by(f32::total_cmp);
         let ms = |part: usize| asked.get(asked.len() * part / 100).copied().unwrap_or_default();
         println!("{file}: {words} words, {keys} keys; one question {:.0} ms, p95 {:.0} ms", ms(50), ms(95));
-        println!("  limit  offers per 100 words  right  keys saved: at once, after 1 letter, after 2");
+        println!("  limit  offers per 100 words  before a letter  right  keys saved: at once, after 1 letter, after 2");
         for (t, limit) in tallies.iter().zip(LIMITS) {
             let part = |n: usize, of: usize| 100.0 * n as f32 / of.max(1) as f32;
             println!(
-                "  {limit:.2}   {:19.1}  {:4.1}%  {:22.1}% {:14.1}% {:7.1}%",
+                "  {limit:.2}   {:19.1}  {:15.1}  {:4.1}%  {:22.1}% {:14.1}% {:7.1}%",
                 part(t.offers, words),
+                part(t.ahead, words),
                 part(t.right, t.offers),
                 part(t.saved[0], keys),
                 part(t.saved[1], keys),

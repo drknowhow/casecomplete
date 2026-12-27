@@ -3395,7 +3395,7 @@ mod tests {
         let _handle = start(|_, _| {}, swallow.clone(), |keys, window, time| {
             let still = || (front_window() == window).then_some(());
             let gap = (time / keys.len() as u32).saturating_sub(Duration::from_millis(4));
-            cc_inject::type_text_keys(keys, gap.min(Duration::from_millis(12)), still).unwrap();
+            cc_inject::type_text_keys(keys, cc_inject::Gap::fixed(gap.min(Duration::from_millis(12))), still).unwrap();
         })
         .unwrap();
         let fields = Fields::open();
@@ -3450,7 +3450,7 @@ mod tests {
                     if kind == 3 {
                         return cc_inject::retype(0, text, go_on).unwrap().is_none();
                     }
-                    cc_inject::type_text_keys(text, Duration::from_millis(gap), go_on).unwrap()
+                    cc_inject::type_text_keys(text, cc_inject::Gap::fixed(Duration::from_millis(gap)), go_on).unwrap()
                 }
             });
             begins.recv().unwrap();
@@ -3487,7 +3487,7 @@ mod tests {
         let (done, took) = mpsc::channel();
         let handle = start(sends(tx), swallow.clone(), move |keys, _, _| {
             let begun = Instant::now();
-            cc_inject::type_text_keys(keys, Duration::ZERO, || Some(())).unwrap();
+            cc_inject::type_text_keys(keys, cc_inject::Gap::NONE, || Some(())).unwrap();
             (0..40).for_each(|_| nudge());
             done.send(begun.elapsed()).unwrap();
         })

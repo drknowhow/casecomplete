@@ -2779,7 +2779,7 @@ fn give_back(keys: &str, window: isize, time: Duration) {
     // With a gap for apps that lose keys in a burst, as far as there is time for it. A key
     // itself takes some 4 ms.
     let each = time / keys.chars().count().max(1) as u32;
-    let gap = each.saturating_sub(Duration::from_millis(4)).min(Duration::from_millis(fix_key_gap_ms()));
+    let gap = cc_inject::Gap::fixed(each.saturating_sub(Duration::from_millis(4)).min(Duration::from_millis(fix_key_gap_ms())));
     for c in keys.chars() {
         let sent = match c {
             '\u{8}' => cc_inject::backspace_slow(1, gap, there).map(|n| n == 1),

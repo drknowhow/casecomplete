@@ -8,6 +8,7 @@ use anyhow::Result;
 use cc_context::{FocusInfo, Rect};
 use cc_engine::{Answer, Engine};
 use cc_hook::Turn;
+use cc_inject::Gap;
 use cc_overlay::{GhostStyle, Overlay, Painted};
 use cc_tray::{Tray, TrayEvent, TrayState};
 use cc_ui::UiServer;
@@ -21,6 +22,14 @@ pub enum How {
     Unicode,
     /// Through the clipboard.
     Paste,
+}
+
+/// A key that goes in by itself is waited for so long at most, in a field that tells when it has
+/// arrived.
+const ARRIVES_WITHIN: Duration = Duration::from_millis(100);
+
+fn until_in(gap: Duration) -> Gap {
+    Gap::until_in(gap, ARRIVES_WITHIN.max(gap))
 }
 
 /// Asked before keys go in; they stop when it returns none. The turn lasts until they are in.
@@ -121,12 +130,12 @@ impl Desk for Windows {
         cc_inject::retype(delete, text, go_on)
     }
     fn backspace<'t>(&self, n: usize, gap: Duration, go_on: GoOn<'_, 't>) -> Result<usize> {
-        cc_inject::backspace_slow(n, gap, go_on)
+        cc_inject::backspace_slow(n, until_in(gap), go_on)
     }
     fn type_text<'t>(&self, text: &str, how: How, gap: Duration, go_on: GoOn<'_, 't>) -> Result<bool> {
         match how {
-            How::Keys => cc_inject::type_text_keys(text, gap, go_on),
-            How::Unicode => cc_inject::type_text_slow(text, gap, go_on),
+            How::Keys => cc_inject::type_text_keys(text, until_in(gap), go_on),
+            How::Unicode => cc_inject::type_text_slow(text, until_in(gap), go_on),
             How::Paste => cc_inject::paste_text(text, go_on),
         }
     }
