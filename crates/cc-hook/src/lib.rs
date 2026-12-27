@@ -65,6 +65,8 @@ const HOLD_MS: u64 = 1000;
 /// A key or click waits this long at most for the orchestrator to say what it is sending, and
 /// the orchestrator for Ctrl, Shift and the like to go down.
 const TURN_WAIT_MS: u64 = 100;
+/// The orchestrator waits this long at most for the hooks to be put back.
+const BACK_WAIT_MS: u64 = 2 * LOOK_EVERY_MS as u64;
 /// What the hook thread types from inside a hook should be in by then. Windows waits 300 ms
 /// for an answer.
 const HOOK_MS: u64 = 200;
@@ -138,7 +140,8 @@ pub struct SwallowState {
     /// made in between would be typed with it.
     coming: AtomicU64,
     is_down: IsDown,
-    /// None of the records of a turn came by the hook.
+    /// None of the records of a turn came by the hook, and it has not been put back yet. What
+    /// the hook thread sends in the place of the orchestrator would then go in twice.
     unheard: AtomicBool,
     /// The captured characters up to this number are typed again. Raised only during a turn.
     typed: AtomicU64,
@@ -198,8 +201,7 @@ impl Drop for Turn<'_> {
         // Windows has asked the hooks about every record by the time that the call returns.
         let mut sending = self.state.sending();
         if std::mem::take(&mut sending.open) && !sending.heard {
-            // Counted at once, which stops an edit of several pieces: a click would have the
-            // next one sent twice. The hook thread tells the orchestrator.
+            // Counted at once, which stops an edit of several pieces.
             self.state.pass(None);
             self.state.unheard.store(true, Ordering::SeqCst);
         }
@@ -330,15 +332,17 @@ impl SwallowState {
     pub fn keep_hold(&self) {
         self.hold_until_ms.store(now_ms() + HOLD_MS, Ordering::SeqCst);
     }
-    /// Waits until the hook thread does not type, and until Windows knows of the Ctrl, Shift or
-    /// the like that the user has just pressed. Not to be called on that thread: it would keep
+    /// Waits until the hook thread does not type, until Windows knows of the Ctrl, Shift or the
+    /// like that the user has just pressed, and until dropped hooks are back. Not to be called on that thread: it would keep
     /// the keys from arriving that the other one waits for.
     pub fn turn(&self) -> Turn<'_> {
-        let mut awaited = (0, Instant::now());
+        let begun = Instant::now();
+        let mut awaited = (0, begun);
         loop {
+            let unheard = self.unheard.load(Ordering::SeqCst) && begun.elapsed() < Duration::from_millis(BACK_WAIT_MS);
             // What the user does goes first: the hook only looks now and then whether it may,
             // and would never find a gap in a long text.
-            if !self.waiting.load(Ordering::SeqCst) {
+            if !unheard && !self.waiting.load(Ordering::SeqCst) {
                 let turn = Turn { state: self, _hands: self.hands.lock().unwrap_or_else(|e| e.into_inner()) };
                 // During the turn, since the hook thread says so before it looks for one.
                 let coming = self.coming.load(Ordering::SeqCst);
@@ -365,14 +369,16 @@ impl SwallowState {
     fn sending(&self) -> MutexGuard<'_, Sending> {
         self.sending.lock().unwrap_or_else(|e| e.into_inner())
     }
-    /// Record `number` of the orchestrator's comes by. Whether it is late.
-    fn is_late(&self, number: u32) -> bool {
+    /// Record `number` of the orchestrator's comes by, or is `done`: the hooks of the other
+    /// programs have answered too. Until then it is still to come, since this hook can be asked
+    /// about a click before they have. Whether it is late.
+    fn is_late(&self, number: u32, done: bool) -> bool {
         let mut sending = self.sending();
         sending.heard |= up_to(sending.first, number);
         // Together with those before it that did not come by: another program has kept them.
         // SAFETY: as in `sends`.
         let of = |r: &INPUT| (unsafe { r.Anonymous.ki.dwExtraInfo } >> NUMBER_SHIFT) as u32;
-        while sending.left.front().is_some_and(|r| up_to(of(r), number)) {
+        while sending.left.front().is_some_and(|r| up_to(of(r), number) && (done || of(r) != number)) {
             sending.left.pop_front();
         }
         up_to(number, sending.late)
@@ -998,15 +1004,6 @@ impl Router {
         self.send(self.swallow.passed(), HookEvent::Wheel);
     }
 
-    /// Tells the orchestrator when its own keys went by without a call, and returns whether.
-    fn tell_unheard(&self) -> bool {
-        let unheard = self.swallow.unheard.swap(false, Ordering::SeqCst);
-        if unheard {
-            self.unseen(None);
-        }
-        unheard
-    }
-
     /// Input went to the app that cannot be followed.
     fn unseen(&self, first: Option<&First>) {
         let seq = self.swallow.pass(first);
@@ -1043,6 +1040,13 @@ impl Router {
     pub fn lost_track(&self, now: u64) {
         self.caps.set(Caps::Unknown(now));
         self.last_down.set((0, self.last_down.get().1));
+    }
+
+    /// The hooks were put back.
+    fn start_over(&self, now: u64) {
+        self.lost_track(now);
+        self.unseen(None);
+        self.swallow.unheard.store(false, Ordering::SeqCst);
     }
 
     /// Whether the key steers the pointer if pointer keys are in use. While it is not known whether
@@ -1089,17 +1093,13 @@ impl Watch {
     /// `GetTickCount` moves in steps of up to 16 ms, and the times come from two places.
     const SLACK_MS: i32 = 100;
 
-    /// Whether to put the hooks back. `input` is the time of the user's last input. `unheard`:
-    /// keys of cc-inject went by without a call.
-    fn look(&mut self, now: u64, input: u32, calls: Calls, unheard: bool) -> bool {
+    /// Whether to put the hooks back. `input` is the time of the user's last input.
+    fn look(&mut self, now: u64, input: u32, calls: Calls) -> bool {
         if calls.keys != self.keys {
             self.keys = calls.keys;
             self.missed = 0;
             self.pause = 0;
             self.not_before = 0;
-        }
-        if unheard {
-            self.missed = Self::MISSES;
         }
         // The tick count starts over after 49 days, so only differences say something.
         if self.open && (calls.tick.wrapping_sub(self.input) as i32) < -Self::SLACK_MS {
@@ -1191,10 +1191,7 @@ impl Hooks {
             Ok(new) => self.mouse = Some(new),
             Err(e) => log::warn!("cc-hook: the mouse hook could not be installed again: {e}"),
         }
-        with_router(|router| {
-            router.lost_track(now_ms());
-            router.unseen(None);
-        });
+        with_router(|router| router.start_over(now_ms()));
     }
 }
 
@@ -1252,8 +1249,8 @@ fn hook_thread(router: impl FnOnce() -> Router, ready: mpsc::Sender<Result<u32, 
                 if let Some(Some(keys)) = with_router(|router| router.free_stuck_keys(now_ms(), front_window())) {
                     log::warn!("cc-hook: the app did not go on; {keys} held keys given back");
                 }
-                let unheard = with_router(Router::tell_unheard) == Some(true);
-                if watch.look(now_ms(), last_input(), CALLS.get(), unheard) {
+                let unheard = with_router(|router| router.swallow.unheard.load(Ordering::SeqCst)) == Some(true);
+                if watch.look(now_ms(), last_input(), CALLS.get()) || unheard {
                     hooks.put_back();
                 }
             }
@@ -1300,8 +1297,12 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         if swallow {
             return LRESULT(1);
         }
+        // SAFETY: forwarding the unchanged arguments; no locks or borrows are held here.
+        let answer = unsafe { CallNextHookEx(None, code, wparam, lparam) };
+        // A click can have come by meanwhile, ahead of which this key was sent once more.
+        return if is_late(kb, true) { LRESULT(1) } else { answer };
     }
-    // SAFETY: forwarding the unchanged arguments; no locks or borrows are held here.
+    // SAFETY: as above.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
@@ -1324,15 +1325,19 @@ fn accept_injected() -> bool {
     *FLAG.get_or_init(|| std::env::var_os("CC_ACCEPT_INJECTED").is_some_and(|v| v == "1"))
 }
 
+/// Whether it is a key of the orchestrator's that the hook thread has sent in its place.
+fn is_late(kb: &KBDLLHOOKSTRUCT, done: bool) -> bool {
+    let number = own_key(kb.dwExtraInfo).map_or(0, |(number, _)| number);
+    number != 0 && with_router(|router| router.swallow.is_late(number, done)) == Some(true)
+}
+
 /// Returns `true` when the key must be swallowed.
 fn handle_key(msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
     let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-    let own = own_key(kb.dwExtraInfo);
-    if let Some((number @ 1.., _)) = own {
-        if with_router(|router| router.swallow.is_late(number)) == Some(true) {
-            return true;
-        }
+    if is_late(kb, false) {
+        return true;
     }
+    let own = own_key(kb.dwExtraInfo);
     let tag = own.map(|(_, tag)| tag);
     if let Some(held) = follow_ctrl(kb.vkCode, tag, down) {
         // Keys reach this procedure in the order they happen, so this is the place to tell
@@ -2324,13 +2329,15 @@ mod tests {
     }
 
     /// One thread sends the text, the other one is the hook: it is asked about each key, and at
-    /// some time about something of the user, which arrives a little later. While `blocked`,
-    /// Windows lets it answer for no key as long as it is asked about that. A key that was made
-    /// before Shift `is_down` and comes after it is a capital.
+    /// some time about something of the user, which arrives a little later. That can be while
+    /// the hooks of other programs are asked about a key. While `blocked`, Windows lets it
+    /// answer for no key as long as it is asked about that. A key that was made before Shift
+    /// `is_down` and comes after it is a capital.
     fn race(round: u64, blocked: bool, is_down: fn(u32) -> bool, asked_about: impl FnOnce(&Router), arrives: impl FnOnce(&Mutex<String>)) -> Raced {
         use cc_inject::Turn as _;
         type Asked = (INPUT, mpsc::Sender<()>);
         type Keys = (mpsc::Receiver<Asked>, Arc<Mutex<String>>, fn(u32) -> bool);
+        type User<'a> = &'a mut dyn FnMut();
         thread_local! {
             static KEYS: RefCell<Option<Keys>> = const { RefCell::new(None) };
         }
@@ -2339,18 +2346,26 @@ mod tests {
             let c = char::from_u32(key.wScan.into()).unwrap();
             if key.time == 0 && is_down(vk::LSHIFT) { c.to_ascii_uppercase() } else { c }
         }
-        /// Answers for the keys that have come by. One that is let through is in the app then.
-        fn answer() {
+        /// Answers for the keys that have come by. One that is let through is in the app when
+        /// the hooks of the other programs have answered too, for which the user can do `then`.
+        fn answer_then(then: User) {
             KEYS.with_borrow(|keys| {
                 let (asked, app, is_down) = keys.as_ref().unwrap();
                 for (key, reply) in asked.try_iter() {
                     let (number, _) = own_key(unsafe { key.Anonymous.ki.dwExtraInfo }).unwrap();
-                    if with_router(|r| r.swallow.is_late(number)) == Some(false) {
-                        app.lock().unwrap().push(letter(&key, *is_down));
+                    let late = |done| with_router(|r| r.swallow.is_late(number, done)).unwrap();
+                    if !late(false) {
+                        then();
+                        if !late(true) {
+                            app.lock().unwrap().push(letter(&key, *is_down));
+                        }
                     }
                     reply.send(()).unwrap();
                 }
             });
+        }
+        fn answer() {
+            answer_then(&mut || {});
         }
         let app = Arc::new(Mutex::new(String::new()));
         let swallow = Arc::new(SwallowState::with_keys(is_down));
@@ -2403,17 +2418,27 @@ mod tests {
                 answer();
             }
         };
-        // The keys are all in after 33.
-        while app.lock().unwrap().len() < round as usize * 7 % 34 {
-            answer();
+        // After so many keys of 33: in the middle of the next one, or a little later.
+        let (after, inside) = (round as usize * 7 % 34, round % 3 == 0);
+        let mut user = Some(|| {
+            with_router(asked_about);
+            if !blocked {
+                // The hooks of other programs are asked too.
+                answer_for(round * 53 % 700);
+            }
+            arrives(&app);
+        });
+        while user.is_some() && !(typist.is_finished() || !inside && app.lock().unwrap().len() >= after) {
+            answer_then(&mut || {
+                if inside && app.lock().unwrap().len() >= after {
+                    user.take().into_iter().for_each(|user| user());
+                }
+            });
         }
-        answer_for(round % 5 * 10);
-        with_router(asked_about);
-        if !blocked {
-            // The hooks of other programs are asked too.
-            answer_for(round * 53 % 700);
+        if let Some(user) = user {
+            answer_for(round % 5 * 10);
+            user();
         }
-        arrives(&app);
         while !typist.is_finished() {
             answer();
         }
@@ -2533,20 +2558,26 @@ mod tests {
                 assert!(!numbers(&keys).contains(&0), "that is no number");
                 (turn, numbers(&keys))
             };
+            // A key is still to come until all hooks have answered.
+            let (turn, abcd) = sends("abcd");
+            assert!(!swallow.is_late(abcd[1], false));
+            assert_eq!(typed_by(&swallow.finish_sending().unwrap()), "bcd");
+            assert!(swallow.is_late(abcd[1], true));
+            drop(turn);
             // Another program keeps the first two: they are not sent again.
             let (turn, abcd) = sends("abcd");
-            assert!(!swallow.is_late(abcd[2]));
+            assert!(!swallow.is_late(abcd[2], true));
             assert_eq!(typed_by(&swallow.finish_sending().unwrap()), "d");
-            assert!(swallow.is_late(abcd[3]));
+            assert!(swallow.is_late(abcd[3], false));
             drop(turn);
             // One that comes by after all, during the next call, does not count for that.
             let (turn, xy) = sends("xy");
-            assert!(swallow.is_late(abcd[3]) && !swallow.is_late(xy[0]));
+            assert!(swallow.is_late(abcd[3], false) && !swallow.is_late(xy[0], true));
             assert_eq!(typed_by(&swallow.finish_sending().unwrap()), "y");
             drop(turn);
             assert!(!swallow.unheard.load(Ordering::SeqCst));
             let (turn, _) = sends("z");
-            assert!(swallow.is_late(xy[1]));
+            assert!(swallow.is_late(xy[1], false));
             drop(turn);
             assert!(swallow.unheard.load(Ordering::SeqCst), "only an old one was heard");
         }
@@ -2611,10 +2642,40 @@ mod tests {
         let sent = PIECES.iter().map_while(|piece| go_on().map(|turn| turn.sends(&mut records(piece))));
         assert_eq!(sent.count(), 1);
         assert_eq!(r.events(), []);
-        assert!(r.router.tell_unheard() && !r.router.tell_unheard());
+        r.router.start_over(0);
         assert_eq!(r.events(), [(2, E::Unseen)]);
-        // Keys that are held go in all the same.
-        assert!(r.key('x') && r.swallow.claim(&r.swallow.turn(), 1));
+    }
+
+    /// Without the keyboard hook the hook thread cannot stop the keys that it sends itself.
+    #[test]
+    fn held_keys_wait_for_hooks_that_were_dropped() {
+        use cc_inject::Turn as _;
+        for click in [false, true] {
+            let r = rig();
+            assert!(r.swallow.begin_capture(0) && r.key('x'));
+            {
+                let turn = r.swallow.turn();
+                turn.sends(&mut records("the "));
+            }
+            let swallow = r.swallow.clone();
+            let app = std::thread::spawn(move || swallow.claim(&swallow.turn(), 1));
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!app.is_finished(), "it types nothing yet");
+            if click {
+                r.router.click(HERE);
+                assert_eq!(r.typed(), "x", "where it was typed");
+            }
+            r.router.start_over(0);
+            let back = Instant::now();
+            assert_eq!(app.join().unwrap(), !click, "once");
+            assert!(back.elapsed().as_millis() < 100, "and at once");
+        }
+        // Not forever, should they never come back.
+        let swallow = SwallowState::default();
+        swallow.unheard.store(true, Ordering::SeqCst);
+        let begun = Instant::now();
+        drop(swallow.turn());
+        assert!((BACK_WAIT_MS..HOLD_MS).contains(&(begun.elapsed().as_millis() as u64)));
     }
 
     #[test]
@@ -2730,7 +2791,7 @@ mod tests {
             if now % 170 == 0 && called(now) {
                 *calls = Calls { tick: now as u32, keys: calls.keys + 1 };
             }
-            if now % 250 == 0 && watch.look(now, (now - now % 170) as u32, *calls, false) {
+            if now % 250 == 0 && watch.look(now, (now - now % 170) as u32, *calls) {
                 back.push(now);
             }
         }
@@ -2743,7 +2804,7 @@ mod tests {
         assert_eq!(watched(&mut watch, &mut calls, 1000, 60_000, |_| true), []);
         // Nobody types for an hour.
         for now in (60_000..3_660_000).step_by(250) {
-            assert!(!watch.look(now, 59_840, calls, false));
+            assert!(!watch.look(now, 59_840, calls));
         }
     }
 
@@ -2761,16 +2822,6 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_hook_is_put_back_at_once_after_keys_of_the_app_went_by() {
-        let (mut watch, calls) = (Watch::default(), Calls { tick: 1000, keys: 7 });
-        assert!(!watch.look(1000, 1000, calls, false));
-        assert!(watch.look(1250, 1000, calls, true));
-        // Not again and again when that does not help.
-        assert!(!watch.look(1500, 1000, calls, true) && !watch.look(1750, 1000, calls, false));
-        assert!(watch.look(2500, 1000, calls, false));
-    }
-
-    #[test]
     fn one_key_that_another_program_keeps_is_no_dropped_hook() {
         let (mut watch, mut calls) = (Watch::default(), Calls::default());
         assert_eq!(watched(&mut watch, &mut calls, 1000, 60_000, |now| now % 1700 != 0), []);
@@ -2785,7 +2836,7 @@ mod tests {
             if look % 4 < 2 {
                 tick = input;
             }
-            back += u32::from(watch.look(u64::from(input), input, Calls { tick, keys: 0 }, false));
+            back += u32::from(watch.look(u64::from(input), input, Calls { tick, keys: 0 }));
         }
         assert_eq!(back, 1);
     }
@@ -2795,7 +2846,7 @@ mod tests {
         let mut watch = Watch::default();
         for look in 0..40u32 {
             let input = (u32::MAX - 2000).wrapping_add(look * 250);
-            assert!(!watch.look(u64::from(look) * 250, input, Calls { tick: input.wrapping_add(5), keys: 1 }, false));
+            assert!(!watch.look(u64::from(look) * 250, input, Calls { tick: input.wrapping_add(5), keys: 1 }));
         }
     }
 
@@ -2831,7 +2882,7 @@ mod tests {
                     let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, windows::Win32::UI::WindowsAndMessaging::PM_REMOVE) };
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                if watch.look(now_ms(), last_input(), CALLS.get(), false) {
+                if watch.look(now_ms(), last_input(), CALLS.get()) {
                     hooks.put_back();
                     back += 1;
                 }
