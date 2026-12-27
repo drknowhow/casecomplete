@@ -18,6 +18,7 @@
 - Tab pressed while a fix is being undone is typed after the undo, and Ctrl no longer stops it. In Notepad either of them could stop it half way
 - In the Notepad of Windows 11, a suggestion goes in whole and at once, and Ctrl+Z takes it back in one step. It went in key by key, and a letter could get lost when Notepad was busy for a moment. Fixes still go in key by key
 - A fix or a suggestion that goes in letter by letter stops when the focus moves to another field that is a control of its own in the same window, such as a search box. The rest of it could end up there
+- Fixes and suggestions also work in rich text fields of web pages that Chrome reports as a plain group. Nothing happened there before
 - Fixes in a long text without a click or a caret key in between keep getting the language model's view. The text sent to it could grow until the model refused it, which was most likely in terminals
 
 ## 0.1.6 (2026-12-27)
