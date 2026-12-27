@@ -91,8 +91,14 @@ pub fn type_text_keys<G: Turn>(text: &str, gap: std::time::Duration, go_on: impl
 /// about each event, one after the other, so a character takes 2 ms and more. The rest of the
 /// piece has to go in ahead of a click of the user, which Windows does not let wait for long.
 const PIECE: usize = 16;
-/// No piece has more characters than this, even if that cuts a word.
+/// No piece takes longer than this many characters without Shift, even if that cuts a word.
 const LONGEST: usize = 2 * PIECE;
+
+/// How many characters without Shift take as long as `c`: that is two records, and four with
+/// Shift or outside the BMP. What needs Shift depends on the keyboard, so this is the most.
+fn cost(c: char) -> usize {
+    if c.is_lowercase() || c.is_ascii_digit() || c == ' ' { c.len_utf16() } else { 2 }
+}
 
 /// Cuts `text` after spaces into pieces of at most `PIECE` characters, longer words apart.
 pub fn pieces(text: &str) -> Vec<&str> {
@@ -110,17 +116,24 @@ pub fn pieces(text: &str) -> Vec<&str> {
     pieces.into_iter().flat_map(|piece| parts(piece, LONGEST)).collect()
 }
 
-/// `text` in parts of `max` characters.
+/// `text` in parts that cost `max` at most.
 fn parts(text: &str, max: usize) -> Vec<&str> {
-    let mut cuts: Vec<usize> = text.char_indices().map(|(at, _)| at).step_by(max).collect();
-    cuts.push(text.len());
-    cuts.windows(2).map(|cut| &text[cut[0]..cut[1]]).collect()
+    let (mut parts, mut from, mut costs) = (Vec::new(), 0, 0);
+    for (at, c) in text.char_indices() {
+        if costs + cost(c) > max {
+            parts.push(&text[from..at]);
+            (from, costs) = (at, 0);
+        }
+        costs += cost(c);
+    }
+    parts.push(&text[from..]);
+    parts
 }
 
 /// How `n` Backspaces and `text` after them go in: all at once unless that is long. Each piece
 /// is some Backspaces and some text.
 pub fn edit_pieces(n: usize, text: &str) -> Vec<(usize, &str)> {
-    if n + text.chars().count() <= 2 * LONGEST {
+    if n + text.chars().map(cost).sum::<usize>() <= 2 * LONGEST {
         return vec![(n, text)];
     }
     let mut texts = pieces(text).into_iter();
@@ -642,7 +655,7 @@ mod tests {
             ("brown fox jumps over the lazy dog", &["brown fox jumps ", "over the lazy ", "dog"]),
             ("überraschungsvolle Wörter  hier", &["überraschungsvolle ", "Wörter  hier"]),
             (" incomprehensibilities", &[" ", "incomprehensibilities"]),
-            ("https://example.org/über/a/long/address x", &["https://example.org/über/a/long/", "address ", "x"]),
+            ("https/example/org/über/a/long/address x", &["https/example/org/über/a/lo", "ng/address ", "x"]),
         ] {
             assert_eq!(pieces(text), cut);
         }
@@ -658,11 +671,16 @@ mod tests {
         assert_eq!(edit_pieces(4, text)[..2], [(4, texts[0]), (0, texts[1])]);
         assert_eq!(edit_pieces(70, "wkr "), [(32, ""), (32, ""), (6, "wkr ")]);
         assert_eq!(edit_pieces(96, ""), [(32, ""), (32, ""), (32, "")]);
-        for (n, text) in [(4, text), (64, "x"), (65, ""), (200, text), (0, text)] {
+        let (loud, faces) = ("THE OFFICE IN THE OLD TOWN IS CLOSED", "😀".repeat(40));
+        for (n, text) in [(4, text), (64, "x"), (65, ""), (200, text), (0, text), (30, loud), (9, &faces)] {
             let edit = edit_pieces(n, text);
             assert_eq!(edit.iter().map(|(n, _)| n).sum::<usize>(), n);
             assert_eq!(edit.iter().map(|(_, text)| *text).collect::<String>(), text);
-            assert!(edit.iter().all(|(n, text)| n + text.chars().count() <= 2 * LONGEST), "{edit:?}");
+            let shift = |unit: u16| if (0x41..=0x5A).contains(&unit) { 0x100 | unit as i16 } else { unit as i16 };
+            for (n, text) in edit {
+                let typed = text.chars().flat_map(|c| char_inputs(c, shift, Live::default())).count();
+                assert!(2 * n + typed <= 128, "{n} and {text}");
+            }
         }
     }
 
