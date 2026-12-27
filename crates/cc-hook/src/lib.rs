@@ -37,6 +37,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use anyhow::Context as _;
+use cc_inject::{CTRL_BACK_TAG, INJECT_TAG, TURN_BIT};
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -47,7 +48,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetKeyboardState, GetLastInputInfo, ToUnicodeEx,
-    LASTINPUTINFO,
+    INPUT, LASTINPUTINFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, PeekMessageW,
@@ -61,7 +62,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const LOOK_EVERY_MS: u32 = 250;
 /// Keys are held for at most this long after the orchestrator last showed that it goes on.
 const HOLD_MS: u64 = 1000;
-/// A key or click waits this long at most for the key that the orchestrator is sending.
+/// A key or click waits this long at most for the orchestrator to say what it is sending.
 const TURN_WAIT_MS: u64 = 100;
 /// Without a key event for this long the release of Caps Lock may have been missed.
 const CAPS_SILENT_MS: u64 = 20_000;
@@ -124,6 +125,8 @@ pub struct SwallowState {
     gate: AtomicU64,
     /// Held by the thread that types, see [`Turn`].
     hands: Mutex<()>,
+    /// What it is sending in this turn.
+    sending: Mutex<Sending>,
     /// A key or click of the user waits for its turn.
     waiting: AtomicBool,
     /// The captured characters up to this number are typed again. Raised only during a turn.
@@ -150,7 +153,66 @@ fn passed_in(gate: u64) -> u64 {
 /// other already has, nor in between.
 #[derive(Debug)]
 pub struct Turn<'a> {
+    state: &'a SwallowState,
     _hands: MutexGuard<'a, ()>,
+}
+
+impl cc_inject::Turn for Turn<'_> {
+    fn sends(&self, records: &mut [INPUT]) {
+        // SAFETY: cc-inject sends nothing but keyboard records.
+        records.iter_mut().for_each(|r| unsafe { r.Anonymous.ki.dwExtraInfo |= TURN_BIT });
+        *self.state.sending() = Sending { left: records.iter().copied().collect(), open: true, finished: false };
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.state.sending().open = false;
+    }
+}
+
+/// The records that the orchestrator sends with one call. Each of them comes by the hook before
+/// it reaches the app, so the hook thread knows which are still to come. It does not wait for
+/// them when a key or click is about to pass: while the hook is asked about a click, Windows
+/// takes no key of another thread. It sends them itself and stops the late ones.
+#[derive(Default)]
+struct Sending {
+    left: VecDeque<INPUT>,
+    open: bool,
+    /// The hook thread has sent what was left.
+    finished: bool,
+}
+
+impl std::fmt::Debug for Sending {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} left, open: {}, finished: {}", self.left.len(), self.open, self.finished)
+    }
+}
+
+/// As long as it lives, the orchestrator leaves the next turn to the hook thread. It can be
+/// begun again meanwhile, for a key of another program, and ends also with a panic.
+struct Waiting<'a> {
+    flag: &'a AtomicBool,
+    before: bool,
+}
+
+impl Waiting<'_> {
+    fn begin(flag: &AtomicBool) -> Waiting<'_> {
+        Waiting { flag, before: flag.swap(true, Ordering::SeqCst) }
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.flag.store(self.before, Ordering::SeqCst);
+    }
+}
+
+/// The hook thread goes first: what the orchestrator was sending is in, and it sends no more as
+/// long as this lives.
+struct First<'a> {
+    _turn: Option<Turn<'a>>,
+    _waiting: Waiting<'a>,
 }
 
 /// What became of a text key.
@@ -207,14 +269,36 @@ impl SwallowState {
         while self.waiting.load(Ordering::SeqCst) {
             std::thread::sleep(std::time::Duration::from_micros(200));
         }
-        Turn { _hands: self.hands.lock().unwrap_or_else(|e| e.into_inner()) }
+        Turn { state: self, _hands: self.hands.lock().unwrap_or_else(|e| e.into_inner()) }
     }
     fn try_turn(&self) -> Option<Turn<'_>> {
         match self.hands.try_lock() {
-            Ok(_hands) => Some(Turn { _hands }),
-            Err(TryLockError::Poisoned(e)) => Some(Turn { _hands: e.into_inner() }),
+            Ok(_hands) => Some(Turn { state: self, _hands }),
+            Err(TryLockError::Poisoned(e)) => Some(Turn { state: self, _hands: e.into_inner() }),
             Err(TryLockError::WouldBlock) => None,
         }
+    }
+    fn sending(&self) -> MutexGuard<'_, Sending> {
+        self.sending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// A record of the orchestrator's comes by. Whether it is late.
+    fn is_late(&self) -> bool {
+        let mut sending = self.sending();
+        sending.left.pop_front();
+        sending.finished
+    }
+    /// Takes what the orchestrator has not sent yet; from here on it is late. None when it is
+    /// not sending, or has not said what.
+    fn finish_sending(&self) -> Option<Vec<INPUT>> {
+        let mut sending = self.sending();
+        if !sending.open {
+            return None;
+        }
+        sending.finished = true;
+        let mut left: Vec<INPUT> = sending.left.drain(..).collect();
+        // SAFETY: as in `sends`.
+        left.iter_mut().for_each(|r| unsafe { r.Anonymous.ki.dwExtraInfo &= !TURN_BIT });
+        Some(left)
     }
     /// Whether the captured character `number` is still to be typed again. Then it has to be
     /// typed, or given up, in this turn: nobody else will.
@@ -252,7 +336,7 @@ impl SwallowState {
     }
     /// Ends the capture from the hook thread. Returns the number of the last captured
     /// character that was typed again; those after it are now the caller's.
-    fn take_over(&self, _turn: &Turn) -> u64 {
+    fn take_over(&self, _first: &First) -> u64 {
         // Counted as input that reached the app, which stops an edit that is half done.
         self.pass();
         let last = self.give_up_capture();
@@ -570,8 +654,9 @@ pub struct Router {
     tx: crossbeam_channel::Sender<Stamped>,
     swallow: Arc<SwallowState>,
     type_keys: Box<dyn Fn(&str, isize)>,
-    /// Lets the orchestrator go on with the key it is sending, see `wait_for_turn`.
+    /// Lets the orchestrator go on, see `go_first`.
     let_go_on: fn(),
+    send: Box<dyn Fn(&[INPUT])>,
     /// The left and the right Ctrl are held, as the keyboard says. Windows' own key state
     /// also follows what cc-inject sends.
     ctrl_held: [Cell<bool>; 2],
@@ -584,7 +669,7 @@ pub struct Router {
 
 impl Router {
     /// `type_keys`: see [`start`]. `let_go_on` is called again and again while the hook waits
-    /// for a key of the orchestrator to go in.
+    /// for the orchestrator.
     pub fn new(
         tx: crossbeam_channel::Sender<Stamped>,
         swallow: Arc<SwallowState>,
@@ -596,6 +681,11 @@ impl Router {
             swallow,
             type_keys: Box::new(type_keys),
             let_go_on,
+            send: Box::new(|records| {
+                if let Err(e) = cc_inject::send_batch(records) {
+                    log::warn!("cc-hook: the rest of an edit did not go in: {e:#}");
+                }
+            }),
             ctrl_held: Default::default(),
             caps: Cell::new(Caps::Up),
             undo_down: Cell::new(false),
@@ -615,7 +705,10 @@ impl Router {
     pub fn press(&self, p: Press, pointer_keys: impl FnOnce() -> bool, text: impl FnOnce() -> Typed) -> bool {
         let state = &self.swallow;
         if is_modifier(p.vk) {
-            if !matches!(p.vk, vk::SHIFT | vk::LSHIFT | vk::RSHIFT | vk::CAPITAL) {
+            if matches!(p.vk, vk::SHIFT | vk::LSHIFT | vk::RSHIFT | vk::CAPITAL) {
+                // In the middle of what is just going in it would change the letters after it.
+                drop(state.capturing().then(|| self.go_first()));
+            } else {
                 // With Ctrl, Alt or Win down, the held keys would become shortcuts.
                 self.let_held_keys_go_first(p.window);
             }
@@ -624,7 +717,7 @@ impl Router {
         }
         if self.may_steer(p.vk, p.now) && pointer_keys() {
             // Its keys are not text, and it may swallow them after us.
-            self.let_held_keys_go_first(p.window);
+            let _first = self.let_held_keys_go_first(p.window);
             self.unseen();
             return false;
         }
@@ -666,7 +759,7 @@ impl Router {
             _ => &[][..],
         };
         if chars.is_empty() {
-            self.let_held_keys_go_first(p.window);
+            let _first = self.let_held_keys_go_first(p.window);
             // The app composes a dead key with the next one, which the shadow cannot follow,
             // so the orchestrator is told an unknown key went through.
             let ev = if matches!(typed, Typed::Dead) { HookEvent::Other(p.vk) } else { ev };
@@ -699,38 +792,49 @@ impl Router {
     }
 
     /// Something is about to pass that moves the caret or the focus, or that keys must not come
-    /// after. Lets the key that is just going in arrive, and types those that are held, so that
-    /// they still go where they were typed.
-    fn let_held_keys_go_first(&self, window: isize) {
+    /// after. Sends what is left of the edit that is just going in, and then the keys that are
+    /// held, so that they still go where they were typed. The caller keeps what it gets until it
+    /// has counted what passes, so that the orchestrator cannot find everything as it was and
+    /// type on.
+    fn let_held_keys_go_first(&self, window: isize) -> Option<First<'_>> {
         if !self.swallow.capturing() {
-            return;
+            return None;
         }
-        let Some(turn) = self.wait_for_turn() else {
+        let Some(first) = self.go_first() else {
             log::warn!("cc-hook: a key or click passes ahead of held keys, the app is stuck typing");
-            return;
+            return None;
         };
         let typed = self.swallow.typed.load(Ordering::SeqCst);
         if self.held.borrow().iter().any(|k| k.number > typed) {
-            self.type_held_keys(&turn, window);
+            self.type_held_keys(&first, window);
         }
+        Some(first)
     }
 
-    /// The turn to type, on the hook thread and with an event waiting. The orchestrator's turn
-    /// lasts as long as it takes to send one key or one edit, for which this thread has to
-    /// answer the hook; `let_go_on` does that. None when it takes too long.
-    fn wait_for_turn(&self) -> Option<Turn<'_>> {
-        let until = Instant::now() + std::time::Duration::from_millis(TURN_WAIT_MS);
-        // This can be called again from `let_go_on`, for a key of another program.
-        let before = self.swallow.waiting.swap(true, Ordering::SeqCst);
-        let turn = loop {
-            let turn = self.swallow.try_turn();
-            if turn.is_some() || Instant::now() >= until {
-                break turn;
+    /// On the hook thread, with an event waiting. The orchestrator can have its turn and not yet
+    /// have said what it sends; while it is waited for, this thread has to answer the hook, which
+    /// `let_go_on` does. None when it takes too long.
+    fn go_first(&self) -> Option<First<'_>> {
+        let begun = Instant::now();
+        let _waiting = Waiting::begin(&self.swallow.waiting);
+        loop {
+            let _turn = self.swallow.try_turn();
+            if _turn.is_some() {
+                return Some(First { _turn, _waiting });
+            }
+            if let Some(left) = self.swallow.finish_sending() {
+                if !left.is_empty() {
+                    #[cfg(test)]
+                    tests::FINISHED.fetch_add(1, Ordering::SeqCst);
+                    (self.send)(&left);
+                }
+                return Some(First { _turn, _waiting });
+            }
+            if begun.elapsed().as_millis() as u64 >= TURN_WAIT_MS {
+                return None;
             }
             (self.let_go_on)();
-        };
-        self.swallow.waiting.store(before, Ordering::SeqCst);
-        turn
+        }
     }
 
     /// Types the held keys again when the orchestrator holds them and is stuck. Returns how
@@ -741,6 +845,7 @@ impl Router {
         if !state.capturing() || now <= deadline {
             return None;
         }
+        let _waiting = Waiting::begin(&state.waiting);
         let Some(turn) = state.try_turn() else {
             // Stuck in the middle of sending a key. Nothing can be typed again as long as that
             // is so, but the keyboard must not stay dead.
@@ -753,11 +858,11 @@ impl Router {
         };
         // Once more: it may have gone on before this turn.
         let stuck = state.capturing() && now > state.hold_until_ms.load(Ordering::SeqCst);
-        stuck.then(|| self.type_held_keys(&turn, window))
+        stuck.then(|| self.type_held_keys(&First { _turn: Some(turn), _waiting }, window))
     }
 
-    fn type_held_keys(&self, turn: &Turn, window: isize) -> usize {
-        let typed = self.swallow.take_over(turn);
+    fn type_held_keys(&self, first: &First, window: isize) -> usize {
+        let typed = self.swallow.take_over(first);
         let held = self.held.take();
         // Its text is not known to the orchestrator from here on.
         self.send(self.swallow.passed(), HookEvent::Unseen);
@@ -781,7 +886,7 @@ impl Router {
 
     /// `window`: the one in front before the click does anything.
     pub fn click(&self, window: isize) {
-        self.let_held_keys_go_first(window);
+        let _first = self.let_held_keys_go_first(window);
         let seq = self.swallow.pass();
         self.swallow.disarm_tab();
         self.swallow.withdraw_undo();
@@ -893,11 +998,6 @@ impl Watch {
 // Windows plumbing
 // ---------------------------------------------------------------------------------------
 
-/// `dwExtraInfo` tag ("CCOM") used by our own SendInput calls.
-const OWN_EXTRA_INFO: usize = 0x4343_4F4D;
-/// Tag ("CCOB") of the Ctrl that cc-inject puts back down after it typed with Ctrl let go of.
-const CTRL_BACK_EXTRA_INFO: usize = 0x4343_4F42;
-
 /// `ToUnicodeEx` wFlags bit 2: do not change the keyboard (dead-key) state (Windows 10 1607+).
 const TOUNICODE_NO_STATE_CHANGE: u32 = 0x4;
 
@@ -982,8 +1082,6 @@ fn with_router<T>(f: impl FnOnce(&Router) -> T) -> Option<T> {
 /// Answers the hook for the keys that another thread is sending, from inside a call of the hook.
 /// No event of the user comes in meanwhile: Windows waits for this call.
 fn answer_the_hook() {
-    #[cfg(test)]
-    tests::WAITS.fetch_add(1, Ordering::SeqCst);
     let mut msg = MSG::default();
     // SAFETY: plain Win32 call; it runs the hook procedures and leaves the queue as it is.
     let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE) };
@@ -1105,12 +1203,16 @@ fn accept_injected() -> bool {
 /// Returns `true` when the key must be swallowed.
 fn handle_key(msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
     let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-    if let Some(held) = follow_ctrl(kb, down) {
+    if kb.dwExtraInfo & TURN_BIT != 0 && with_router(|router| router.swallow.is_late()) == Some(true) {
+        return true;
+    }
+    let tag = kb.dwExtraInfo & !TURN_BIT;
+    if let Some(held) = follow_ctrl(kb.vkCode, tag, down) {
         // Keys reach this procedure in the order they happen, so this is the place to tell
         // whether the user let go of Ctrl before it was put back down. It would stay down.
         return !held;
     }
-    if kb.dwExtraInfo == OWN_EXTRA_INFO {
+    if tag == INJECT_TAG {
         log::trace!("own key flags={:#x}", kb.flags.0);
         return false;
     }
@@ -1156,8 +1258,8 @@ fn handle_key(msg: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
 
 /// Notes whether the user holds Ctrl. For the Ctrl that cc-inject puts back down, returns
 /// whether the user still does.
-fn follow_ctrl(kb: &KBDLLHOOKSTRUCT, down: bool) -> Option<bool> {
-    let side = match kb.vkCode {
+fn follow_ctrl(vk: u32, tag: usize, down: bool) -> Option<bool> {
+    let side = match vk {
         vk::CONTROL | vk::LCONTROL => 0,
         vk::RCONTROL => 1,
         _ => return None,
@@ -1165,9 +1267,9 @@ fn follow_ctrl(kb: &KBDLLHOOKSTRUCT, down: bool) -> Option<bool> {
     CTX.with(|cell| {
         let guard = cell.try_borrow().ok()?;
         let held = &guard.as_ref()?.ctrl_held[side];
-        match kb.dwExtraInfo {
-            CTRL_BACK_EXTRA_INFO => return Some(held.get()),
-            OWN_EXTRA_INFO => {}
+        match tag {
+            CTRL_BACK_TAG => return Some(held.get()),
+            INJECT_TAG => {}
             _ => held.set(down),
         }
         None
@@ -1244,8 +1346,8 @@ mod tests {
     use super::*;
     use HookEvent as E;
 
-    /// How often the hook thread waited for a turn of the orchestrator.
-    pub(super) static WAITS: AtomicU64 = AtomicU64::new(0);
+    /// How many edits the hook thread finished.
+    pub(super) static FINISHED: AtomicU64 = AtomicU64::new(0);
 
     // ---- decide ----
 
@@ -1655,12 +1757,12 @@ mod tests {
         const WM_KEYUP: u32 = 0x0101;
         let (_rx, swallow) = install_ctx();
         let ctrl = |extra| kb(vk::LCONTROL, if extra == 0 { 0 } else { LLKHF_INJECTED.0 }, extra);
-        let back = ctrl(CTRL_BACK_EXTRA_INFO);
+        let back = ctrl(CTRL_BACK_TAG);
         assert!(feed(WM_KEYDOWN, &back), "never held");
         assert!(!feed(WM_KEYDOWN, &ctrl(0)));
-        assert!(!feed(WM_KEYUP, &ctrl(OWN_EXTRA_INFO)));
+        assert!(!feed(WM_KEYUP, &ctrl(INJECT_TAG)));
         assert!(!feed(WM_KEYDOWN, &back), "our own release is not the user's");
-        assert!(feed(WM_KEYDOWN, &kb(vk::RCONTROL, LLKHF_INJECTED.0, CTRL_BACK_EXTRA_INFO)), "the other one");
+        assert!(feed(WM_KEYDOWN, &kb(vk::RCONTROL, LLKHF_INJECTED.0, CTRL_BACK_TAG)), "the other one");
         assert!(!feed(WM_KEYUP, &ctrl(0)));
         assert!(feed(WM_KEYDOWN, &back), "let go of meanwhile");
         assert_eq!(swallow.passed(), 0);
@@ -1700,7 +1802,7 @@ mod tests {
         let injected = kb(vk::TAB, LLKHF_INJECTED.0, 0);
         assert!(!feed(WM_KEYDOWN, &injected));
         assert_eq!(rx.try_recv(), Ok((1, E::Unseen)), "another program's key still reaches the app");
-        let tagged = kb(vk::TAB, 0, OWN_EXTRA_INFO);
+        let tagged = kb(vk::TAB, 0, INJECT_TAG);
         assert!(!feed(WM_KEYDOWN, &tagged));
         let plain = kb(vk::TAB, 0, 0);
         const WM_KEYUP: u32 = 0x0101;
@@ -2010,10 +2112,223 @@ mod tests {
         assert!(by_hook > 0, "the hook thread never got to type");
     }
 
+    /// A key-down of each character, as cc-inject sends them.
+    fn records(text: &str) -> Vec<INPUT> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        let key = |c| KEYBDINPUT { wScan: c as u16, dwFlags: KEYEVENTF_UNICODE, dwExtraInfo: INJECT_TAG, ..Default::default() };
+        text.chars().map(|c| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: key(c) } }).collect()
+    }
+
+    fn typed_by(records: &[INPUT]) -> String {
+        let key = |r: &INPUT| unsafe { r.Anonymous.ki };
+        assert!(records.iter().all(|r| key(r).dwExtraInfo == INJECT_TAG), "the hook's own keys carry no mark");
+        records.iter().map(|r| char::from_u32(key(r).wScan.into()).unwrap()).collect()
+    }
+
+    /// The hook as Windows calls it: the orchestrator's keys come by one after the other.
+    #[test]
+    fn what_is_left_of_an_edit_goes_in_before_a_click_and_its_late_keys_are_stopped() {
+        use cc_inject::Turn as _;
+        let app = std::rc::Rc::new(RefCell::new(String::new()));
+        let swallow = Arc::new(SwallowState::default());
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut router = Router::new(tx, swallow.clone(), {
+            let app = app.clone();
+            move |keys: &str, _| app.borrow_mut().push_str(keys)
+        }, || panic!("nothing to wait for"));
+        router.send = Box::new({
+            let app = app.clone();
+            move |left| app.borrow_mut().push_str(&typed_by(left))
+        });
+        CTX.with(|c| *c.borrow_mut() = Some(router));
+        let come_by = |edit: &[INPUT]| for r in edit {
+            let key = unsafe { r.Anonymous.ki };
+            assert_eq!(key.dwExtraInfo, INJECT_TAG | TURN_BIT);
+            if !feed(WM_KEYDOWN, &KBDLLHOOKSTRUCT { dwExtraInfo: key.dwExtraInfo, ..packet(char::from_u32(key.wScan.into()).unwrap()) }) {
+                app.borrow_mut().push(char::from_u32(key.wScan.into()).unwrap());
+            }
+        };
+        let click = |mark| {
+            with_router(|r| r.click(HERE));
+            app.borrow_mut().push(mark);
+        };
+        assert!(swallow.begin_capture(0));
+        assert_eq!(with_router(|r| r.press(press(0x41, 0), || false, || Typed::Text('x'.into()))), Some(true), "held");
+        let turn = swallow.turn();
+        let mut edit = records("the ");
+        turn.sends(&mut edit);
+        come_by(&edit[..1]);
+        click('|');
+        assert_eq!(*app.borrow(), "the x|", "the edit, the held key, the click");
+        click('|');
+        come_by(&edit[1..]);
+        assert_eq!(*app.borrow(), "the x||");
+        drop(turn);
+        // The next edit has nothing to do with it.
+        let turn = swallow.turn();
+        let mut edit = records("so ");
+        turn.sends(&mut edit);
+        come_by(&edit);
+        drop(turn);
+        click('|');
+        assert_eq!(*app.borrow(), "the x||so |");
+        assert!(rx.try_iter().all(|(_, ev)| !matches!(ev, E::Char(_))), "none of them is taken for the user's");
+        CTX.with(|c| *c.borrow_mut() = None);
+    }
+
+    /// One thread sends a text in pieces and stops when something has passed, the other one is
+    /// the hook: it is asked about each key, and at some time a click comes. Windows may or may
+    /// not let it answer for keys while it is asked about the click.
+    #[test]
+    fn a_text_ends_after_a_whole_piece_when_a_click_comes() {
+        use cc_inject::Turn as _;
+        type Asked = (INPUT, mpsc::Sender<()>);
+        thread_local! {
+            static KEYS: RefCell<Option<(mpsc::Receiver<Asked>, Arc<Mutex<String>>)>> = const { RefCell::new(None) };
+        }
+        /// Answers for the keys that have come by. One that is let through is in the app then.
+        fn answer() {
+            KEYS.with_borrow(|keys| {
+                let (asked, app) = keys.as_ref().unwrap();
+                for (key, reply) in asked.try_iter() {
+                    if with_router(|r| r.swallow.is_late()) == Some(false) {
+                        app.lock().unwrap().push(char::from_u32(unsafe { key.Anonymous.ki.wScan }.into()).unwrap());
+                    }
+                    reply.send(()).unwrap();
+                }
+            });
+        }
+        const PIECES: [&str; 4] = ["brown fox ", "jumps over ", "the lazy ", "dog"];
+        let (mut finished, mut stopped) = (0, 0);
+        for round in 0..600u64 {
+            let app = Arc::new(Mutex::new(String::new()));
+            let swallow = Arc::new(SwallowState::default());
+            let blocked = round % 2 == 0;
+            let go_on = if blocked { std::thread::yield_now } else { answer };
+            let mut router = Router::new(crossbeam_channel::unbounded().0, swallow.clone(), |_, _| {}, go_on);
+            let by_hook = std::rc::Rc::new(Cell::new(0));
+            router.send = Box::new({
+                let (app, by_hook) = (app.clone(), by_hook.clone());
+                move |left| {
+                    by_hook.set(1);
+                    left.chunks(1).for_each(|r| {
+                        app.lock().unwrap().push_str(&typed_by(r));
+                        if !blocked {
+                            answer();
+                        }
+                    });
+                }
+            });
+            CTX.with(|c| *c.borrow_mut() = Some(router));
+            let (ask, asked) = mpsc::channel::<Asked>();
+            KEYS.set(Some((asked, app.clone())));
+            assert!(swallow.begin_capture(0));
+            let typist = std::thread::spawn({
+                let swallow = swallow.clone();
+                move || {
+                    let begun = Instant::now();
+                    for piece in PIECES {
+                        let turn = swallow.turn();
+                        if swallow.passed() != 0 {
+                            return false;
+                        }
+                        let mut keys = records(piece);
+                        turn.sends(&mut keys);
+                        for key in keys {
+                            let (reply, replied) = mpsc::channel();
+                            ask.send((key, reply)).unwrap();
+                            replied.recv().unwrap();
+                        }
+                    }
+                    assert!(begun.elapsed().as_millis() < 1000);
+                    true
+                }
+            });
+            let click_at = Instant::now() + std::time::Duration::from_micros(round * 37 % 400);
+            while Instant::now() < click_at {
+                answer();
+            }
+            with_router(|r| r.click(HERE));
+            app.lock().unwrap().push('|');
+            while !typist.is_finished() {
+                answer();
+            }
+            let whole = typist.join().unwrap();
+            let text = app.lock().unwrap().clone();
+            let ends: Vec<String> = (0..=4).map(|n| PIECES[..n].concat() + "|").collect();
+            assert!(ends.contains(&text), "round {round}: {text:?}");
+            assert_eq!(whole, text == ends[4], "round {round}: {text:?}");
+            finished += by_hook.get();
+            stopped += u32::from(!whole);
+        }
+        CTX.with(|c| *c.borrow_mut() = None);
+        assert!(finished > 50 && stopped > 50, "{finished} finished by the hook, {stopped} stopped");
+    }
+
+    /// What the orchestrator found in its turn stays so until the turn is over: no click is
+    /// counted in between.
+    #[test]
+    fn a_click_is_counted_in_its_own_turn() {
+        let swallow = Arc::new(SwallowState::default());
+        let router = Router::new(crossbeam_channel::unbounded().0, swallow.clone(), |_, _| {}, std::hint::spin_loop);
+        assert!(swallow.begin_capture(0));
+        let clicking = AtomicBool::new(true);
+        let changed = std::thread::scope(|s| {
+            let typist = s.spawn(|| {
+                let mut changed = 0;
+                while clicking.load(Ordering::SeqCst) {
+                    let _turn = swallow.turn();
+                    let seen = swallow.passed();
+                    (0..200).for_each(|_| std::hint::spin_loop());
+                    changed += u32::from(swallow.passed() != seen);
+                }
+                changed
+            });
+            for _ in 0..100_000 {
+                router.click(HERE);
+            }
+            clicking.store(false, Ordering::SeqCst);
+            typist.join().unwrap()
+        });
+        assert_eq!(changed, 0);
+    }
+
+    #[test]
+    fn shift_waits_for_what_is_just_going_in() {
+        let swallow = Arc::new(SwallowState::default());
+        let router = Router::new(crossbeam_channel::unbounded().0, swallow.clone(), |_, _| panic!("nothing is held"), std::thread::yield_now);
+        assert!(swallow.begin_capture(0));
+        let (begun, begins) = mpsc::channel();
+        let sending = AtomicBool::new(true);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _turn = swallow.turn();
+                begun.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                sending.store(false, Ordering::SeqCst);
+            });
+            begins.recv().unwrap();
+            assert!(!router.press(press(vk::LSHIFT, 0), || false, || Typed::Nothing));
+            assert!(!sending.load(Ordering::SeqCst));
+        });
+        assert!(swallow.capturing(), "the capture goes on");
+    }
+
+    #[test]
+    fn a_panic_while_waiting_does_not_stop_the_orchestrator() {
+        let swallow = Arc::new(SwallowState::default());
+        let router = Router::new(crossbeam_channel::unbounded().0, swallow.clone(), |_, _| {}, || panic!("on purpose"));
+        assert!(swallow.begin_capture(0));
+        let turn = swallow.turn();
+        assert!(catch_unwind(AssertUnwindSafe(|| router.click(HERE))).is_err());
+        drop(turn);
+        drop(swallow.turn());
+    }
+
     /// A long text goes in as many pieces, each in a turn of its own.
     #[test]
     fn a_click_goes_in_before_the_next_piece() {
-        // As slow to look again as the real one.
+        // As slow to look again as the real one. The pieces are not said here.
         let look = || std::thread::sleep(std::time::Duration::from_micros(200));
         let swallow = Arc::new(SwallowState::default());
         let router = Router::new(crossbeam_channel::unbounded().0, swallow.clone(), |_, _| {}, look);
@@ -2346,16 +2661,16 @@ mod tests {
         fields.key(b);
         fields.pump(100);
         assert_eq!((fields.text(0), fields.text(1)), ("xaab".into(), "b".into()), "a went where it was typed");
-        // The same while another thread types, as the main loop of the app does. The click waits
-        // for what is just going in, and what comes after that stays out: the next key, or the
-        // next piece of a long text.
+        // The same while another thread types, as the main loop of the app does. What is just
+        // going in comes before the click, and what comes after that stays out: the next key, or
+        // the next piece of a long text.
         const TEXTS: [(&str, u64); 3] = [
             ("0123456789", 0),
             ("0123456789", 2),
             ("one two three four five six seven eight nine ten eleven", 0),
         ];
         let window = fields.window.0 as isize;
-        let (mut stopped, mut waited, mut slowest) = (0, 0, std::time::Duration::ZERO);
+        let (mut stopped, mut slowest) = (0, std::time::Duration::ZERO);
         for round in 0..21u64 {
             let (text, gap) = TEXTS[round as usize % 3];
             fields.clear();
@@ -2376,22 +2691,22 @@ mod tests {
             });
             begins.recv().unwrap();
             std::thread::sleep(std::time::Duration::from_millis(round * gap.min(1)));
-            let before = WAITS.load(Ordering::SeqCst);
             slowest = slowest.max(fields.click(1));
-            waited += u32::from(WAITS.load(Ordering::SeqCst) > before);
             let whole = sender.join().unwrap();
             stopped += u32::from(!whole);
             fields.key(b);
             fields.pump(60);
             let first = fields.text(0);
-            let typed = first.strip_suffix('a').unwrap_or_else(|| panic!("round {round}: {first:?}"));
-            assert!(text.starts_with(typed) && whole == (typed == text), "round {round}: {first:?}");
-            assert!(gap > 0 || whole || typed.ends_with(' '), "round {round}: cut inside a word: {first:?}");
-            assert_eq!(fields.text(1), "b", "round {round}");
+            let round = format!("round {round}, second field {:?}", fields.text(1));
+            let typed = first.strip_suffix('a').unwrap_or_else(|| panic!("{round}: {first:?}"));
+            assert!(text.starts_with(typed) && whole == (typed == text), "{round}: {first:?}");
+            assert!(gap > 0 || whole || typed.ends_with(' '), "{round}: cut inside a word: {first:?}");
+            assert_eq!(fields.text(1), "b", "{round}");
         }
-        println!("{waited} clicks waited for a key, {stopped} stopped the typing, the slowest arrived after {slowest:?}");
-        assert!(waited > 0, "no click came while a key went in");
-        assert!(stopped > 0, "no click came between two keys");
+        let finished = FINISHED.load(Ordering::SeqCst);
+        println!("{finished} edits finished by the hook, {stopped} texts stopped, the slowest click arrived after {slowest:?}");
+        assert!(finished > 0, "no click came while keys went in");
+        assert!(stopped > 0, "no click came between two pieces");
     }
 
     /// The keys are sent from inside the timer, on the thread that also has to answer the hook
@@ -2421,60 +2736,6 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(600));
         drop(handle);
         println!("40 keys in {took:?}");
-    }
-
-    /// How long a key waits for an edit that is just going in. Nothing is typed: the edit is
-    /// `records` events of a key that means nothing, and so is the key. Only while nobody uses
-    /// the PC.
-    #[test]
-    #[ignore]
-    fn a_key_waits_no_longer_than_the_edit_takes() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::*;
-        let idle = || unsafe { GetTickCount() }.wrapping_sub(last_input());
-        assert!(idle() > 3000, "the PC is in use");
-        std::env::set_var("CC_ACCEPT_INJECTED", "1");
-        let unused = |tag, flags| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0xE8), dwFlags: flags, dwExtraInfo: tag, ..Default::default() } },
-        };
-        let send = |records: &[INPUT]| {
-            let begun = Instant::now();
-            assert_eq!(unsafe { SendInput(records, std::mem::size_of::<INPUT>() as i32) } as usize, records.len());
-            begun.elapsed()
-        };
-        let (tx, _rx) = crossbeam_channel::unbounded();
-        let swallow = Arc::new(SwallowState::default());
-        let _handle = start(tx, swallow.clone(), |_, _| {}).unwrap();
-        for records in [2, 20, 60] {
-            let edit: Vec<INPUT> = (0..records / 2).flat_map(|_| [unused(OWN_EXTRA_INFO, KEYBD_EVENT_FLAGS(0)), unused(OWN_EXTRA_INFO, KEYEVENTF_KEYUP)]).collect();
-            let alone = (0..5).map(|_| send(&edit)).max().unwrap();
-            let (mut met, mut edits, mut keys) = (0, vec![], vec![]);
-            for _ in 0..15 {
-                assert!(swallow.begin_capture(swallow.passed()));
-                let before = WAITS.load(Ordering::SeqCst);
-                let (began, begins) = mpsc::channel();
-                let took = std::thread::scope(|s| {
-                    let edit = s.spawn(|| {
-                        let _turn = swallow.turn();
-                        began.send(()).unwrap();
-                        send(&edit)
-                    });
-                    begins.recv().unwrap();
-                    let key = send(&[unused(0, KEYBD_EVENT_FLAGS(0)), unused(0, KEYEVENTF_KEYUP)]);
-                    (edit.join().unwrap(), key)
-                });
-                swallow.give_up_capture();
-                if WAITS.load(Ordering::SeqCst) > before {
-                    met += 1;
-                    edits.push(took.0);
-                    keys.push(took.1);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            edits.sort();
-            keys.sort();
-            println!("{records} events: alone at most {alone:?}; {met} of 15 met; edits {edits:?}; keys {keys:?}");
-        }
     }
 
     #[test]
