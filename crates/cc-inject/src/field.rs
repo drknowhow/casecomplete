@@ -199,7 +199,11 @@ mod tests {
         w.field.send(WM_UNDO, 0, 0, MESSAGE);
         assert_eq!(w.text(), "so ");
         for text in ["na\u{ef}ve \u{65e5}\u{672c} ", "\u{1F600} \u{1F600}"] {
-            assert_eq!((w.field.put(text, yes), w.text().ends_with(text)), (Put::In, true));
+            // The first time, Windows can take longer than `put` waits to find a font for it.
+            w.field.put(text, yes);
+            let behind = w.text().encode_utf16().count() as u32;
+            assert_eq!(w.field.selection(Duration::from_secs(5)), Some((behind, behind)), "{text}");
+            assert_eq!((w.field.put(text, yes), w.text().ends_with(text)), (Put::In, true), "{text}");
         }
         // In the middle of a text.
         w.caret(1, 1);
