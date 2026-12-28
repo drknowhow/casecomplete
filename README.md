@@ -55,7 +55,7 @@ A tray icon opens a flyout with today's numbers and the switches. The dashboard 
 2. On first start it downloads the inference engine ([llama.cpp](https://github.com/ggml-org/llama.cpp)) and the default model, Gemma 3 1B (about 1 GB), into `%LOCALAPPDATA%\CaseComplete`.
 3. Click the tray icon. Turn on **Start with Windows** in Settings if you want it always there.
 
-An NVIDIA GPU gives about 120 ms from keystroke to suggestion. On CPU, pick SmolLM2 360M in the Model menu.
+With SmolLM2 360M on an NVIDIA RTX 5060 Ti, a word appears about 50 to 65 ms after the key, and 95% of them within 85 ms (typed into Notepad, Chrome and the Claude app). Gemma 3 1B takes about 15 ms longer to answer there. On CPU, pick SmolLM2 360M in the Model menu.
 
 Requirements: Windows 11 (Windows 10 should work), the WebView2 runtime (included with Windows 11).
 
