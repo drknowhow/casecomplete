@@ -1,9 +1,7 @@
 import React from 'react';
-import {AbsoluteFill, Easing, interpolate, spring, useCurrentFrame, useVideoConfig} from 'remotion';
+import {AbsoluteFill, spring, useCurrentFrame, useVideoConfig} from 'remotion';
 import {C, F, type Layout} from '../theme';
 import {Arrow, Kicker} from '../components/brand';
-
-const clamp = {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'} as const;
 
 export const LEARNS_DUR = 192;
 
@@ -59,23 +57,15 @@ const Chip: React.FC<{
   );
 };
 
-const DATA = [52, 57, 63, 68, 74, 79, 84, 88];
+// Measured: about four of five words offered were right, in a test on text written by people.
+const RIGHT = [true, true, true, true, false];
 
-const Chart: React.FC<{frame: number; width: number; height: number}> = ({frame, width, height}) => {
-  const p = interpolate(frame, [34, 150], [0, 1], {...clamp, easing: Easing.bezier(0.33, 0, 0.25, 1)});
-  const pad = {l: 70, r: 30, t: 20, b: 50};
-  const w = width - pad.l - pad.r;
-  const h = height - pad.t - pad.b;
-  const y = (v: number) => pad.t + h - ((v - 40) / 60) * h;
-  const x = (i: number) => pad.l + (i / (DATA.length - 1)) * w;
-  const line = DATA.map((v, i) => `${i ? 'L' : 'M'}${x(i)} ${y(v)}`).join(' ');
-  const area = `${line} L${x(DATA.length - 1)} ${pad.t + h} L${x(0)} ${pad.t + h} Z`;
-  const fi = p * (DATA.length - 1);
-  const i0 = Math.min(DATA.length - 2, Math.floor(fi));
-  const v = DATA[i0] + (DATA[i0 + 1] - DATA[i0]) * (fi - i0);
-  const cx = pad.l + p * w;
+const Offered: React.FC<{frame: number; width: number}> = ({frame, width}) => {
+  const {fps} = useVideoConfig();
+  const gap = 20;
+  const box = (width - gap * (RIGHT.length - 1)) / RIGHT.length;
   return (
-    <div style={{display: 'flex', flexDirection: 'column', gap: 6}}>
+    <div style={{display: 'flex', flexDirection: 'column', gap: 30}}>
       <div style={{display: 'flex', alignItems: 'baseline', justifyContent: 'space-between'}}>
         <div
           style={{
@@ -87,42 +77,47 @@ const Chart: React.FC<{frame: number; width: number; height: number}> = ({frame,
             color: C.ghost,
           }}
         >
-          Suggestions you accept
+          Words offered
         </div>
-        <div style={{fontFamily: F.display, fontWeight: 600, fontSize: 76, color: C.paper, fontVariantNumeric: 'tabular-nums'}}>
-          {Math.round(v)}%
-        </div>
+        <div style={{fontFamily: F.display, fontWeight: 600, fontSize: 76, lineHeight: 1.1, color: C.paper}}>4 of 5 right</div>
       </div>
-      <svg width={width} height={height} style={{display: 'block', overflow: 'visible'}}>
-        <defs>
-          <linearGradient id="fillg" x1="0" x2="0" y1="0" y2="1">
-            <stop offset="0" stopColor={C.blue} stopOpacity="0.38" />
-            <stop offset="1" stopColor={C.blue} stopOpacity="0" />
-          </linearGradient>
-          <clipPath id="reveal">
-            <rect x={0} y={0} width={cx} height={height} />
-          </clipPath>
-        </defs>
-        {[50, 75, 100].map((g) => (
-          <g key={g}>
-            <line x1={pad.l} x2={pad.l + w} y1={y(g)} y2={y(g)} stroke={C.hair} strokeWidth={2} />
-            <text x={pad.l - 14} y={y(g) + 8} textAnchor="end" fontFamily={F.body} fontSize={22} fill={C.ghost}>
-              {g}%
-            </text>
-          </g>
-        ))}
-        <g clipPath="url(#reveal)">
-          <path d={area} fill="url(#fillg)" />
-          <path d={line} fill="none" stroke={C.blue} strokeWidth={6} strokeLinejoin="round" strokeLinecap="round" />
-        </g>
-        <circle cx={cx} cy={y(v)} r={11} fill={C.paper} stroke={C.blue} strokeWidth={5} opacity={p > 0 ? 1 : 0} />
-        <text x={pad.l} y={height - 8} fontFamily={F.body} fontSize={22} fill={C.ghost}>
-          Week 1
-        </text>
-        <text x={pad.l + w} y={height - 8} textAnchor="end" fontFamily={F.body} fontSize={22} fill={C.ghost}>
-          Week 8
-        </text>
-      </svg>
+      <div style={{display: 'flex', gap}}>
+        {RIGHT.map((ok, i) => {
+          const s = spring({frame: frame - 40 - i * 9, fps, config: {damping: 14, mass: 0.6}});
+          return (
+            <div
+              key={i}
+              style={{
+                width: box,
+                height: box,
+                boxSizing: 'border-box',
+                borderRadius: 24,
+                background: ok ? 'rgba(46,139,87,0.2)' : 'rgba(247,247,245,0.05)',
+                border: `3px solid ${ok ? C.greenText : C.hairStrong}`,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                opacity: s,
+                transform: `scale(${0.7 + 0.3 * s})`,
+              }}
+            >
+              <svg width={box * 0.5} height={box * 0.5} viewBox="0 0 40 40">
+                <path
+                  d={ok ? 'M7 21 L16 30 L33 11' : 'M11 11 L29 29 M29 11 L11 29'}
+                  fill="none"
+                  stroke={ok ? C.greenText : C.ghost}
+                  strokeWidth="5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </div>
+          );
+        })}
+      </div>
+      <div style={{fontFamily: F.body, fontSize: 28, lineHeight: 1.4, color: C.dim}}>
+        It shows a word only when it is sure enough. Rounded, from a test on text written by people.
+      </div>
     </div>
   );
 };
@@ -183,7 +178,7 @@ export const Learns: React.FC<{layout: Layout}> = ({layout}) => {
             tag="added"
             tagColor="#6FA2EA"
             tagBg="rgba(58,123,213,0.2)"
-            sub="You undid the fix, so it is a word now."
+            sub="You undid the fix twice, so it is a word now."
             width={chipW}
           >
             <span>
@@ -214,7 +209,7 @@ export const Learns: React.FC<{layout: Layout}> = ({layout}) => {
             transform: `translateY(${(1 - chartIn) * 30}px)`,
           }}
         >
-          <Chart frame={frame} width={portrait ? 888 : 688} height={portrait ? 400 : 330} />
+          <Offered frame={frame} width={portrait ? 888 : 688} />
         </div>
       </div>
     </AbsoluteFill>

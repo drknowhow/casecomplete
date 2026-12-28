@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/hero.gif" alt="CaseComplete fixing typos and completing a sentence as you type" width="860">
+  <img src="docs/hero.gif" alt="CaseComplete fixing typos and offering the next word in grey as you type" width="860">
 </p>
 
 <p align="center">

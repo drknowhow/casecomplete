@@ -59,6 +59,70 @@ export const TabKey: React.FC<{depth: number; scale?: number}> = ({depth, scale 
   );
 };
 
+export const CHORD_W = 372;
+
+/** Ctrl, Alt and the right arrow, pressed together. */
+export const ChordKeys: React.FC<{depth: number; scale?: number}> = ({depth, scale = 1}) => {
+  const h = 118 * scale;
+  const travel = 12 * scale;
+  const face = interpolateColors(depth, [0, 1], ['#2B2F37', C.blue]);
+  const w = ((CHORD_W - 2 * 12) / 3) * scale;
+  const keys: React.ReactNode[] = [
+    'Ctrl',
+    'Alt',
+    <svg key="arrow" width={44 * scale} height={30 * scale} viewBox="0 0 44 30" style={{display: 'block'}}>
+      <path
+        d="M4 15 H38 M27 4 L39 15 L27 26"
+        fill="none"
+        stroke={C.paper}
+        strokeWidth="5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>,
+  ];
+  return (
+    <div style={{display: 'flex', gap: 12 * scale, height: h + travel}}>
+      {keys.map((k, i) => (
+        <div key={i} style={{position: 'relative', width: w, height: h + travel}}>
+          <div
+            style={{
+              position: 'absolute',
+              inset: `${travel}px 0 0 0`,
+              borderRadius: 22 * scale,
+              background: '#08090B',
+              boxShadow: `0 ${18 * (1 - depth) * scale}px ${40 * scale}px rgba(0,0,0,0.45)`,
+            }}
+          />
+          <div
+            style={{
+              position: 'absolute',
+              left: 0,
+              top: travel * depth,
+              width: w,
+              height: h,
+              boxSizing: 'border-box',
+              borderRadius: 22 * scale,
+              background: face,
+              border: `${2 * scale}px solid rgba(255,255,255,${0.14 + 0.2 * depth})`,
+              boxShadow: `0 0 ${60 * depth * scale}px rgba(58,123,213,${0.55 * depth})`,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              fontFamily: F.body,
+              fontWeight: 600,
+              fontSize: 32 * scale,
+              color: C.paper,
+            }}
+          >
+            {k}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+};
+
 export const Stat: React.FC<{
   label: string;
   value: React.ReactNode;

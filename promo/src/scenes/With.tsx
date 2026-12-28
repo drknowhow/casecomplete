@@ -1,9 +1,9 @@
 import React from 'react';
 import {AbsoluteFill, Easing, interpolate, spring, useCurrentFrame, useVideoConfig} from 'remotion';
 import {C, F, type Layout} from '../theme';
-import {docAt, fixTimes, typeWords, type Part} from '../lib/typing';
+import {docAt, typeWords, type Part} from '../lib/typing';
 import {DocText} from '../components/text';
-import {Stat, TabKey, Win, pressDepth, pulseAt} from '../components/ui';
+import {CHORD_W, ChordKeys, Stat, TabKey, Win, pressDepth, pulseAt} from '../components/ui';
 import {Kicker} from '../components/brand';
 
 const clamp = {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'} as const;
@@ -17,23 +17,26 @@ const s1 = typeWords(
   'with-email',
   FPC,
 );
-const G1 = {text: 'but easy to get wrong.', showT: s1.end + 5, acceptT: s1.end + 27};
-const G2 = {text: ' Could you take a look before Friday?', showT: G1.acceptT + 8, acceptT: G1.acceptT + 30};
-const SW = G2.acceptT + 24; // switch surfaces
+// One grey word at a time; the rest of the sentence only when it is asked for.
+const G1 = {text: 'but', showT: s1.end + 3, acceptT: s1.end + 26};
+const G2 = {text: ' easy', showT: G1.acceptT + 5, acceptT: G1.acceptT + 27};
+const ASK = G2.acceptT + 24; // Ctrl+Alt+Right
+const G3 = {text: ' to get wrong.', showT: ASK + 5, acceptT: ASK + 32};
+const SW = G3.acceptT + 22; // switch surfaces
 const SW_LEN = 16;
-const s3 = typeWords(SW + SW_LEN, 'fix teh>the tst>test', 'with-term', FPC);
-const G3 = {text: 'that fails on empty input', showT: s3.end + 5, acceptT: s3.end + 25};
-const DONE = G3.acceptT;
-export const WITH_DUR = DONE + 80;
+// In a terminal it fixes typos and shows no grey text.
+const s3 = typeWords(SW + SW_LEN, 'fix teh>the tst>test taht>that fails', 'with-term', FPC);
+const DONE = s3.end;
+// Fixed, so that the voice and the music stay in step with the scenes after this one.
+export const WITH_DUR = 410;
 
-const EMAIL: Part[] = [s1.part, {kind: 'ghost', ghost: G1}, {kind: 'ghost', ghost: G2}];
-const TERM: Part[] = [s3.part, {kind: 'ghost', ghost: G3}];
-const FIXES = [...fixTimes(EMAIL), ...fixTimes(TERM)];
+const EMAIL: Part[] = [s1.part, ...[G1, G2, G3].map((ghost): Part => ({kind: 'ghost', ghost}))];
+const TERM: Part[] = [s3.part];
 const ACCEPTS = [G1.acceptT, G2.acceptT, G3.acceptT];
 
 /** Active typing time; the clock pauses while the camera moves between apps. */
 const activeFrames = (f: number) =>
-  Math.max(0, Math.min(f, G2.acceptT) - T0) + Math.max(0, Math.min(f, DONE) - (SW + SW_LEN));
+  Math.max(0, Math.min(f, G3.acceptT) - T0) + Math.max(0, Math.min(f, DONE) - (SW + SW_LEN));
 
 const Field: React.FC<{label: string; children: React.ReactNode}> = ({label, children}) => (
   <div
@@ -141,9 +144,9 @@ const Terminal: React.FC<{width: number; fontSize: number; frame: number; minHei
 
 const Caption: React.FC<{frame: number; size: number}> = ({frame, size}) => {
   const lines: [number, number, string][] = [
-    [G1.showT, G2.showT, 'Tab accepts the whole sentence'],
-    [G2.showT, SW, 'Tab again chains the next one'],
-    [SW + SW_LEN, WITH_DUR + 1, 'Same keys in the terminal'],
+    [G1.showT, ASK - 12, 'Tab takes the grey word'],
+    [ASK - 12, SW, 'Or ask for the rest'],
+    [SW + SW_LEN, WITH_DUR + 1, 'In the terminal it fixes your typos'],
   ];
   return (
     <div style={{position: 'relative', height: size * 1.3, flex: 1}}>
@@ -195,6 +198,15 @@ export const With: React.FC<{layout: Layout}> = ({layout}) => {
 
   const keyIn = spring({frame: frame - G1.showT, fps, config: {damping: 16, mass: 0.6}});
   const depth = pressDepth(frame, ACCEPTS);
+  // The keys on show: Tab, the three keys that ask, Tab again, and none in the terminal.
+  // The place for them grows before the three are drawn and shrinks after, so nothing overlaps.
+  const between = (a: number, b: number, c: number, d: number) =>
+    Math.min(interpolate(frame, [ASK + a, ASK + b], [0, 1], clamp), interpolate(frame, [ASK + c, ASK + d], [1, 0], clamp));
+  const chord = between(-10, -5, 10, 14);
+  const noTab = between(-16, -11, 14, 20);
+  const wide = between(-18, -10, 14, 20);
+  const keyScale = portrait ? 1 : 1.05;
+  const keyW = (210 + (CHORD_W - 210) * wide) * keyScale * (1 - sw);
 
   const statStyle: React.CSSProperties = portrait ? {width: 960} : {width: 444};
   const stats = (
@@ -208,15 +220,15 @@ export const With: React.FC<{layout: Layout}> = ({layout}) => {
         style={statStyle}
       />
       <Stat
-        label="Fix time"
-        value="118 ms"
+        label="Grey word after"
+        value="64 ms"
         color={C.paper}
-        sub="per fix, on your GPU"
-        pulse={Math.max(pulseAt(frame, FIXES, 9), finale)}
+        sub="median, SmolLM2, RTX 5060 Ti"
+        pulse={pulseAt(frame, [G1.showT, G2.showT], 12)}
         style={statStyle}
       />
       <Stat
-        label="Sentences"
+        label="Suggestions taken"
         value={accepts}
         color={accepts > 0 ? C.blue : C.paper}
         sub={frame < T0 ? 'ready' : done ? `in ${secs} s` : `in ${secs} s, so far`}
@@ -270,14 +282,21 @@ export const With: React.FC<{layout: Layout}> = ({layout}) => {
       style={{
         display: 'flex',
         alignItems: 'center',
-        gap: 36,
+        gap: 36 * (1 - sw),
         width: winW,
         opacity: keyIn,
         transform: `translateY(${(1 - keyIn) * 30}px)`,
       }}
     >
       <Caption frame={frame} size={portrait ? 36 : 38} />
-      <TabKey depth={depth} scale={portrait ? 1 : 1.05} />
+      <div style={{position: 'relative', width: keyW, height: 130 * keyScale, opacity: 1 - sw}}>
+        <div style={{position: 'absolute', right: 0, top: 0, opacity: 1 - noTab}}>
+          <TabKey depth={depth} scale={keyScale} />
+        </div>
+        <div style={{position: 'absolute', right: 0, top: 0, opacity: chord}}>
+          <ChordKeys depth={pressDepth(frame, [ASK])} scale={keyScale} />
+        </div>
+      </div>
     </div>
   );
 
