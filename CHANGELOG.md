@@ -1,25 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.1.7 (2026-12-27)
 
-- One grey word takes the place of the grey sentence. It is the rest of the word you are typing or the next one, and it is shown only when the language model is sure enough of it and at least three letters are left. Tab types it, and the next word follows if there is one. In running text by people, about four of five words offered were right
-- Ctrl+Alt+Right asks for the rest of the sentence. Tab takes all of it and Ctrl+Tab one word, as before. The key goes to the program you are in where there is nothing to go on from: in terminals, in an empty field, right after a click until the field has been read again, while CaseComplete is paused and while no model runs
-- Words come faster. The app asks the model once for each word, when the word before it ends, and looks up every further letter in that answer. Until now it waited for a pause of a tenth of a second and then had the model write a whole sentence
-- Ctrl+Tab switches tabs again while a grey word is on show, and Shift+Tab always goes to the program you are in
-- Esc puts words away until you begin the next one. While you delete, none is offered
-- No grey text is drawn when there is other text behind the cursor on the same line
-- The grey text moves along when a program moves its cursor late. Before, it could stand on top of the letter just typed
-- Right before a suggestion goes in, the app also checks that the text before the cursor is still the one it was made for. If your last letter is not there yet, it waits up to 0.15 seconds for it, and then leaves the text alone
-- Tab and Esc go to the program you are in as soon as your next key has made the grey text wrong, even if it has not left the screen yet. Holding one of them down after it was used for a suggestion does nothing more
-- The check for passwords, card numbers and other long numbers now covers all text that the language model gets. For a fix, the sentence before the one you type could go to it unchecked. The model runs on your PC, so that text did not leave it
-- The confidence setting now applies to words. It starts at 0.70, and a value set in 0.1.6 or earlier is not taken over, since it was measured over a sentence. At the right end of the slider no words are offered, and fixes go on
-- Words and sentences are counted apart. The keys you press for a suggestion are deducted from the characters it saved, so a word you take saves one less than it has letters
+- One grey word takes the place of the grey sentence. It is the rest of the word you are typing or the next one. It appears when the language model is sure enough of it and at least three characters are left to type. Tab takes it, and the next word may follow. In a test on text written by people, about four of five words offered were right
+- Ctrl+Alt+Right asks for the rest of the sentence. Tab takes as much of it as is on the screen, and Ctrl+Tab one word. The key goes to the program you are in when CaseComplete knows of no text to go on from, in terminals, while it is paused and while no model runs
+- Words come faster. The app asks the model when a word ends and uses that answer for the letters of the next one. Until now it waited for a pause of a tenth of a second and then had the model write a whole sentence
+- Ctrl+Tab goes to the program you are in while a single grey word is on show, so that it switches tabs again. Shift+Tab no longer takes a suggestion
+- Esc puts the suggestion away and, as a rule, offers no more words until you type the next space. After a Backspace, none is offered until you type again
+- No suggestion is shown when the app finds other text behind the cursor on the same line. Some programs do not tell what is there
+- The app looks at the cursor twice more shortly after a key and moves the grey text along when the program has moved its cursor late. Before, it could stand on top of the letter just typed
+- Before a suggestion goes in, the app also compares the text before the cursor with the one it was made for, where the program gives its text. If the last letters are not there yet, it waits about 0.15 seconds for them and then leaves the text alone
+- Tab and Esc go to the program you are in as soon as a letter you type no longer fits the grey text, even if that has not left the screen yet. Holding one of them down after it was used for a suggestion does nothing more
+- The check for passwords with a label, card numbers and other long numbers now covers all text that the language model gets. For a fix, the sentence before the one you type could go to it unchecked. The model runs on your PC, so that text did not leave it
+- The confidence setting now applies to words and starts at 0.70. A value set in an earlier version is not taken over, since it was measured over a sentence. At 1.00 no words are offered by themselves. Fixes and Ctrl+Alt+Right still work. `CC_WORD_CONFIDENCE` takes the place of `CC_MIN_CONFIDENCE`
+- The charts for time and confidence show words only. The totals still include sentences
+- Characters saved now leaves out the keys you press for a suggestion: one for each Tab or Ctrl+Tab, and one for asking for a sentence. This also applies to suggestions you took in earlier versions, so your total may go down a little
 - Shift+Enter pressed while a fix or a suggestion goes in stays Shift+Enter. It arrived as Enter, which sends the message in many chat apps
-- Tab pressed while a fix is being undone is typed after the undo, and Ctrl no longer stops it. In Notepad either of them could stop it half way
-- In the Notepad of Windows 11, a suggestion goes in whole and at once, and Ctrl+Z takes it back in one step. It went in key by key, and a letter could get lost when Notepad was busy for a moment. Fixes still go in key by key
-- A fix or a suggestion that goes in letter by letter stops when the focus moves to another field that is a control of its own in the same window, such as a search box. The rest of it could end up there
+- Tab pressed while a fix is being undone is typed after the undo, and Ctrl pressed alone no longer stops it. In Notepad either of them could stop it half way
+- In the Notepad of Windows 11, a suggestion goes in whole when the app can see that all your letters have arrived, and Ctrl+Z then takes it back in one step. Otherwise it goes in key by key as before, which could lose a letter when Notepad was busy for a moment. Fixes still go in key by key
+- A fix or a suggestion that goes in key by key stops when the focus moves to another control of the same window, such as a search box. The rest of it could end up there. Fields that share one control, as on a web page, cannot be told apart that quickly
 - Fixes and suggestions also work in rich text fields of web pages that Chrome reports as a plain group. Nothing happened there before
-- Fixes in a long text without a click or a caret key in between keep getting the language model's view. The text sent to it could grow until the model refused it, which was most likely in terminals
+- When a fix is checked with the language model, only the last part of a long text is sent. Without a click or a caret key in between, the text could grow until the model refused it, which was most likely in terminals
 
 ## 0.1.6 (2026-12-27)
 

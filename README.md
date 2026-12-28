@@ -37,8 +37,8 @@
 | | |
 |---|---|
 | **Fixes typos on the space bar** | `thhe` becomes `the`, `becuase` becomes `because`, the instant you finish the word. A brief blue underline shows what moved. Press `←` within 3 seconds to undo. |
-| **Finishes your words** | When the model is sure of the word you are typing, or of the next one, it stands there in grey. `Tab` takes it and the next one follows. `Esc` puts words away until you begin another. |
-| **Finishes a sentence when you ask** | `Ctrl+Alt+→` writes the rest of the sentence in grey. `Tab` takes all of it, `Ctrl+Tab` one word. |
+| **Finishes your words** | When the model is sure of the word you are typing, or of the next one, it stands there in grey. `Tab` takes it, and the next one may follow. `Esc` puts it away. |
+| **Finishes a sentence when you ask** | `Ctrl+Alt+→` writes the rest of the sentence in grey. `Tab` takes what you see of it, `Ctrl+Tab` one word. |
 | **Learns how you write** | Retype a word you just closed and the pair becomes an autocorrect entry. Undo a fix twice and the word joins your dictionary. Rules you keep undoing stop auto-applying. |
 | **Works everywhere** | Mail, chat, browsers, editors. In terminals, Claude Code's prompt included, it fixes typos and shows no grey text. |
 | **Keeps your secrets** | Card numbers, SSNs, IBANs, account numbers and `password:` style secrets never reach the model. Banking and health sites are off by default. |
@@ -55,7 +55,7 @@ A tray icon opens a flyout with today's numbers and the switches. The dashboard 
 2. On first start it downloads the inference engine ([llama.cpp](https://github.com/ggml-org/llama.cpp)) and the default model, Gemma 3 1B (about 1 GB), into `%LOCALAPPDATA%\CaseComplete`.
 3. Click the tray icon. Turn on **Start with Windows** in Settings if you want it always there.
 
-With SmolLM2 360M on an NVIDIA RTX 5060 Ti, a word appears about 50 to 65 ms after the key, and 95% of them within 85 ms (typed into Notepad, Chrome and the Claude app). Gemma 3 1B takes about 15 ms longer to answer there. On CPU, pick SmolLM2 360M in the Model menu.
+With SmolLM2 360M on an NVIDIA RTX 5060 Ti, the median time from key to grey word was 50 to 64 ms in Notepad, Chrome and the Claude app, and 95% of the words came within 85 ms. After a `Tab` the next word can take about 170 ms. Asked directly, Gemma 3 1B answered in 31 ms there and SmolLM2 in 16 ms. On CPU, pick SmolLM2 360M in the Model menu.
 
 Requirements: Windows 11 (Windows 10 should work), the WebView2 runtime (included with Windows 11).
 
@@ -90,7 +90,7 @@ cargo build --release
 powershell -File installer\build.ps1     # builds installer\out\CaseComplete-<version>.msi
 ```
 
-`CC_CONSOLE=1` opens a console with the log; otherwise the log is `%LOCALAPPDATA%\CaseComplete\casecomplete.log`. Other knobs: `CC_MODEL`, `CC_WORD_CONFIDENCE`, `CC_AUTO_APPLY_UP_TO` (`off|S0|S1|S2`), `CC_FIX_INJECT` (`keys|slow|paste|fast`), `CC_INJECT` (how accepted text goes in: `keys|type|paste`). For test drivers, `CC_ACCEPT_INJECTED=1` takes other programs' key presses as typing and `CC_STATUS=<file>` appends what the app does as JSON lines, without text.
+`CC_CONSOLE=1` opens a console with the log; otherwise the log is `%LOCALAPPDATA%\CaseComplete\casecomplete.log`. Other knobs: `CC_MODEL`, `CC_WORD_CONFIDENCE`, `CC_AUTO_APPLY_UP_TO` (`off|S0|S1|S2`), `CC_FIX_INJECT` (`keys|slow|paste|fast`), `CC_INJECT` (how accepted text goes in: `keys|type|paste`; with `keys`, Notepad may get it whole). For test drivers, `CC_ACCEPT_INJECTED=1` takes other programs' key presses as typing and `CC_STATUS=<file>` appends what the app does as JSON lines, with the program's name and without your text.
 
 ### Layout
 
