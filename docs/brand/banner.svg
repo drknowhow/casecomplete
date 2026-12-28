@@ -8,6 +8,6 @@
     <path d="M92 36 V76" stroke="#FFFFFF" stroke-width="11" stroke-linecap="round"/>
   </g>
   <text x="296" y="178" font-family="Space Grotesk, Segoe UI, Helvetica, Arial, sans-serif" font-weight="700" font-size="72" fill="#FFFFFF" letter-spacing="-2">CaseComplete</text>
-  <text x="300" y="236" font-family="IBM Plex Sans, Segoe UI, Helvetica, Arial, sans-serif" font-weight="400" font-size="30" fill="#9A9DA3">Just type. Fixes your typos, finishes your sentences, learns how you write.</text>
+  <text x="300" y="236" font-family="IBM Plex Sans, Segoe UI, Helvetica, Arial, sans-serif" font-weight="400" font-size="30" fill="#9A9DA3">Just type. Fixes your typos, finishes your words, learns how you write.</text>
   <text x="300" y="282" font-family="IBM Plex Sans, Segoe UI, Helvetica, Arial, sans-serif" font-weight="500" font-size="22" fill="#3A7BD5">Windows  ·  100% local  ·  open source</text>
 </svg>

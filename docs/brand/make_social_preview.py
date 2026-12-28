@@ -41,7 +41,7 @@ def main():
     mark(d, 110, 200, 220)
     d.text((380, 215), "CaseComplete", font=font("segoeuib.ttf", 92), fill=WHITE)
     d.text((386, 330), "Just type.", font=font("segoeuib.ttf", 46), fill=WHITE)
-    d.text((386, 395), "Fixes your typos, finishes your sentences, learns how you write.", font=font("segoeui.ttf", 30), fill=GHOST)
+    d.text((386, 395), "Fixes your typos, finishes your words, learns how you write.", font=font("segoeui.ttf", 30), fill=GHOST)
     d.text((386, 450), "Windows  ·  100% local  ·  open source", font=font("segoeuisb.ttf", 26), fill=BLUE)
     out = HERE / "social-preview.png"
     img.save(out, optimize=True)

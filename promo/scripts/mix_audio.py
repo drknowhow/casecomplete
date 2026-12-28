@@ -18,16 +18,16 @@ MUSIC_GAIN = 0.42
 DUCK_GAIN = 0.16
 RAMP_S = 0.18
 VO_GAIN = 1.0
-# (file, start second)
+# (file, start second in the video, the part of the recording to use in seconds)
 LINES = [
-    ("vo1.mp3", 4.4),
-    ("vo2.mp3", 7.3),
-    ("vo3.mp3", 10.0),
-    ("vo4.mp3", 14.0),
-    ("vo5.mp3", 20.0),
-    ("vo6.mp3", 22.8),
-    ("vo7.mp3", 29.2),
-    ("vo8.mp3", 35.6),
+    ("vo1.mp3", 4.4, None),
+    ("vo2.mp3", 7.3, None),
+    ("vo3.mp3", 10.0, None),
+    ("vo4.mp3", 15.0, (2.75, 4.1)),  # "Tab to accept."
+    ("vo4.mp3", 16.45, (4.45, None)),  # "Tab again for the next one."
+    ("vo6.mp3", 22.8, None),
+    ("vo7.mp3", 29.2, None),
+    ("vo8.mp3", 35.6, None),
 ]
 VIDEOS = ["casecomplete-promo.mp4", "casecomplete-promo-vertical.mp4"]
 
@@ -55,8 +55,12 @@ def main() -> None:
     total = int(LENGTH_S * SR)
     vo = np.zeros(total, dtype=np.float32)
     active = np.zeros(total, dtype=bool)
-    for name, start in LINES:
-        clip = fade_edges(decode(AUDIO / name))
+    for name, start, part in LINES:
+        clip = decode(AUDIO / name)
+        if part:
+            a, b = part
+            clip = clip[int(a * SR) : int(b * SR) if b else None]
+        clip = fade_edges(clip)
         s = int(start * SR)
         e = min(total, s + len(clip))
         vo[s:e] += clip[: e - s] * VO_GAIN

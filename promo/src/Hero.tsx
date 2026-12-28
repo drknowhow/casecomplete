@@ -1,31 +1,37 @@
 import React from 'react';
 import {AbsoluteFill, interpolate, useCurrentFrame} from 'remotion';
 import {C, F} from './theme';
-import {typeWords, type Part} from './lib/typing';
+import {typeLetters, typeWords, type Part} from './lib/typing';
 import {Backdrop, Mark, Wordmark} from './components/brand';
 import {TabKey, pressDepth} from './components/ui';
 import {Email} from './scenes/With';
 
 const clamp = {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'} as const;
 
-// A 6-second seamless loop of the "with" moment for the README.
-export const HERO_DUR = 180;
+// An 8-second seamless loop of the "with" moment for the README.
+export const HERO_DUR = 240;
 const T0 = 14;
 const s = typeWords(T0, 'I hahve>have been stuck on thsi>this becuase>because teh>the', 'hero', 2.1);
-const G = {text: 'parser drops empty lines.', showT: s.end + 6, acceptT: s.end + 34};
-const PARTS: Part[] = [s.part, {kind: 'ghost', ghost: G}];
-const FADE = 150;
-const RESET = 166;
+// The next word, the one after it, and the rest of a word that is begun.
+const G1 = {text: 'parser', showT: s.end + 3, acceptT: s.end + 27};
+const G2 = {text: ' drops', showT: G1.acceptT + 5, acceptT: G1.acceptT + 27};
+const s2 = typeLetters(G2.acceptT + 10, ' empty li', 2.1);
+const G3 = {text: 'nes', showT: s2.end + 3, acceptT: s2.end + 23};
+const GHOSTS = [G1, G2, G3];
+const ghost = (g: typeof G1): Part => ({kind: 'ghost', ghost: g});
+const PARTS: Part[] = [s.part, ghost(G1), ghost(G2), s2.part, ghost(G3)];
+const FADE = 210;
+const RESET = 226;
 
 export const Hero: React.FC = () => {
   const frame = useCurrentFrame();
   // After the fade the composer is empty again, matching frame 0 so the loop is seamless.
   const f = frame >= RESET ? frame - HERO_DUR : frame;
   const docOpacity = frame >= RESET ? 1 : interpolate(frame, [FADE, RESET - 2], [1, 0], clamp);
-  const depth = pressDepth(frame, [G.acceptT]);
+  const depth = pressDepth(frame, GHOSTS.map((g) => g.acceptT));
   // The keycap stays on screen (the loop never pops); its caption lights up while there is a ghost to take.
   const capO = Math.min(
-    interpolate(frame, [G.showT - 4, G.showT + 4], [0.35, 1], clamp),
+    interpolate(frame, [G1.showT - 4, G1.showT + 4], [0.35, 1], clamp),
     interpolate(frame, [FADE, RESET - 2], [1, 0.35], clamp),
   );
 
@@ -43,7 +49,7 @@ export const Hero: React.FC = () => {
         <Email width={1700} fontSize={64} frame={f} lines={3.5} parts={PARTS} start={0} docOpacity={docOpacity} />
         <div style={{display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 36}}>
           <div style={{fontFamily: F.body, fontWeight: 500, fontSize: 44, color: C.paper, opacity: capO}}>
-            Tab accepts the sentence
+            Tab takes the grey word
           </div>
           <TabKey depth={depth} scale={1.1} />
         </div>

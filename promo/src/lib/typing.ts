@@ -54,7 +54,10 @@ export const replay = (events: KeyEvent[], frame: number) => {
 
 export type TypedWord = {typed: string; fixed?: string; charT: number[]; spaceT: number; fixT: number};
 export type Ghost = {text: string; showT: number; acceptT: number};
-export type Part = {kind: 'words'; words: TypedWord[]} | {kind: 'ghost'; ghost: Ghost};
+export type Part =
+  | {kind: 'words'; words: TypedWord[]}
+  | {kind: 'letters'; text: string; charT: number[]}
+  | {kind: 'ghost'; ghost: Ghost};
 
 // Fix latency: 118 ms at 30 fps is ~3.5 frames.
 export const FIX_LATENCY = 4;
@@ -81,6 +84,12 @@ export const typeWords = (
     words.push({typed, fixed, charT, spaceT, fixT: fixed ? spaceT + FIX_LATENCY : Infinity});
   }
   return {part: {kind: 'words', words}, end: words[words.length - 1].spaceT};
+};
+
+/** Text typed letter by letter with no fix and no closing space, such as the start of a word. */
+export const typeLetters = (start: number, text: string, fpc = 2): {part: Part; end: number} => {
+  const charT = [...text].map((_, k) => Math.round(start + k * fpc));
+  return {part: {kind: 'letters', text, charT}, end: charT[charT.length - 1]};
 };
 
 export type Seg =
@@ -121,6 +130,12 @@ export const docAt = (parts: Part[], f: number): DocState => {
         }
         segs.push({kind: 'plain', text: ' '});
       }
+    } else if (p.kind === 'letters') {
+      const n = p.charT.filter((t) => t <= f).length;
+      if (n === 0) break;
+      lastKey = Math.max(lastKey, p.charT[n - 1]);
+      segs.push({kind: 'plain', text: p.text.slice(0, n)});
+      if (n < p.text.length) break;
     } else {
       const g = p.ghost;
       if (f < g.showT) break;
@@ -135,7 +150,3 @@ export const docAt = (parts: Part[], f: number): DocState => {
   }
   return {segs, ghost, lastKey, fixes, accepts};
 };
-
-/** All fix frames in a document, for stat pulses. */
-export const fixTimes = (parts: Part[]) =>
-  parts.flatMap((p) => (p.kind === 'words' ? p.words.filter((w) => w.fixed).map((w) => w.fixT) : []));
